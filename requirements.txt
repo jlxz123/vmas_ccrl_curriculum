@@ -1,0 +1,11 @@
+numpy
+scikit-image
+Pillow
+torch
+tensordict
+torchrl
+vmas
+tqdm
+matplotlib
+tensorboard
+wandb

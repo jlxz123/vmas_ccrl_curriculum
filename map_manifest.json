@@ -1,0 +1,81 @@
+{
+  "defaults": {
+    "split": "train",
+    "fixed_spawn": [
+      0,
+      0
+    ]
+  },
+  "maps": {
+    "test_map_l1.npy": {
+      "split": "test",
+      "fixed_spawn": [
+        15,
+        16
+      ]
+    },
+    "test_map_l2.npy": {
+      "split": "test",
+      "fixed_spawn": [
+        15,
+        16
+      ]
+    },
+    "test_map_l3.npy": {
+      "split": "test",
+      "fixed_spawn": [
+        18,
+        17
+      ]
+    },
+    "test_map_l4.npy": {
+      "split": "test",
+      "fixed_spawn": [
+        17,
+        17
+      ]
+    },
+    "test_map_l5.npy": {
+      "split": "test",
+      "fixed_spawn": [
+        18,
+        20
+      ]
+    },
+    "train_map_l1.npy": {
+      "split": "train",
+      "fixed_spawn": [
+        15,
+        15
+      ]
+    },
+    "train_map_l2.npy": {
+      "split": "train",
+      "fixed_spawn": [
+        15,
+        16
+      ]
+    },
+    "train_map_l3.npy": {
+      "split": "train",
+      "fixed_spawn": [
+        17,
+        19
+      ]
+    },
+    "train_map_l4.npy": {
+      "split": "train",
+      "fixed_spawn": [
+        17,
+        17
+      ]
+    },
+    "train_map_l5.npy": {
+      "split": "train",
+      "fixed_spawn": [
+        16,
+        17
+      ]
+    }
+  }
+}

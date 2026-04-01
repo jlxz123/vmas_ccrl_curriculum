@@ -1,0 +1,38 @@
+# Python 缓存
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+
+# 虚拟环境
+.venv/
+venv/
+env/
+
+# 编辑器
+.idea/
+.vscode/
+
+# 系统文件
+.DS_Store
+Thumbs.db
+
+# 测试与工具缓存
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# 训练输出
+runs_autonomy/
+runs_intent_finetune/
+runs_ccrl_curriculum/
+runs_ccrl_stage/
+intent_datasets/
+wandb/
+
+# 权重与媒体文件
+*.pt
+*.pth
+*.mp4
+*.gif
+*.log

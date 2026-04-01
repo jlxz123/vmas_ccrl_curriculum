@@ -1,0 +1,9 @@
+{
+    "auto_explore_stage_1": {
+        "phase": "auto_explore",
+        "stage_level": 1,
+        "trained_time": "2026-03-31_23-46-55",
+        "model_original_dir": "runs_ccrl_stage/s1_map1__2026-03-31_23-46-55/model/stage_best.pt",
+        "model_now_dir": "trained_models/stage_1_best.pt"
+    }
+}
