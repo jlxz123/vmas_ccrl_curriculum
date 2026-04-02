@@ -959,7 +959,7 @@ def parse_args():
     parser.add_argument(
         "--checkpoint_path",
         type=str,
-        default=r"runs_ccrl_stage\s1_map1__2026-03-31_23-46-55\model\stage_best.pt",
+        default=r"runs_ccrl_stage\s2_map1_map2__2026-04-01_12-28-58\model\stage_best.pt",
         help="待可视化的 checkpoint 完整路径。给了这个参数时，优先直接使用它。",
     )
     parser.add_argument(
@@ -995,7 +995,7 @@ def parse_args():
     parser.add_argument(
         "--map_file",
         type=str,
-        default=r"CCRLMaps\train_map_l1.npy",
+        default=r"CCRLMaps\train_map_l2.npy",
         help="可选：强行指定一张地图来回放。不给时会优先用 checkpoint 对应的当前地图。",
     )
     parser.add_argument(

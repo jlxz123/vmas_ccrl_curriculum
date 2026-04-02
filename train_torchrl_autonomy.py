@@ -80,6 +80,26 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--map_completion_threshold", type=float, default=defaults.map_completion_threshold)
     parser.add_argument("--map_done_reward", type=float, default=defaults.map_done_reward)
     parser.add_argument("--no_progress_penalty", type=float, default=defaults.no_progress_penalty)
+    parser.add_argument(
+        "--known_obstacle_clearance_threshold",
+        type=float,
+        default=defaults.known_obstacle_clearance_threshold,
+    )
+    parser.add_argument(
+        "--known_obstacle_clearance_penalty_scale",
+        type=float,
+        default=defaults.known_obstacle_clearance_penalty_scale,
+    )
+    parser.add_argument(
+        "--known_obstacle_clearance_improvement_reward_scale",
+        type=float,
+        default=defaults.known_obstacle_clearance_improvement_reward_scale,
+    )
+    parser.add_argument(
+        "--known_obstacle_clearance_improvement_clip",
+        type=float,
+        default=defaults.known_obstacle_clearance_improvement_clip,
+    )
     parser.add_argument("--collision_penalty", type=float, default=defaults.collision_penalty)
     return parser
 
@@ -147,6 +167,10 @@ def build_config(args: argparse.Namespace) -> base.TrainConfig:
             "map_completion_threshold": args.map_completion_threshold,
             "map_done_reward": args.map_done_reward,
             "no_progress_penalty": args.no_progress_penalty,
+            "known_obstacle_clearance_threshold": args.known_obstacle_clearance_threshold,
+            "known_obstacle_clearance_penalty_scale": args.known_obstacle_clearance_penalty_scale,
+            "known_obstacle_clearance_improvement_reward_scale": args.known_obstacle_clearance_improvement_reward_scale,
+            "known_obstacle_clearance_improvement_clip": args.known_obstacle_clearance_improvement_clip,
             "collision_penalty": args.collision_penalty,
         }
     )

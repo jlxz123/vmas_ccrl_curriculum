@@ -30,6 +30,7 @@ import torch.nn as nn
 from torch.distributions import Categorical, kl_divergence
 from tensordict import TensorDict
 from tensordict.nn import TensorDictModule, TensorDictSequential
+from tensordict.nn.probabilistic import InteractionType
 from torchrl.modules import ProbabilisticActor
 from torchrl.objectives import ClipPPOLoss, ValueEstimators
 try:
@@ -411,6 +412,10 @@ class TrainConfig:
     map_completion_threshold: float = 0.99
     map_done_reward: float = 1.0
     no_progress_penalty: float = -0.005
+    known_obstacle_clearance_threshold: float = 0.35
+    known_obstacle_clearance_penalty_scale: float = 0.005
+    known_obstacle_clearance_improvement_reward_scale: float = 0.001
+    known_obstacle_clearance_improvement_clip: float = 0.05
     escape_reward_scale: float = 0.30
     escape_reward_clip: float = 0.05
     escape_reward_trigger_distance: float = 1.0
@@ -583,6 +588,10 @@ def make_env_kwargs(cfg: TrainConfig) -> dict:
         "map_completion_threshold": cfg.map_completion_threshold,
         "map_done_reward": cfg.map_done_reward,
         "no_progress_penalty": cfg.no_progress_penalty,
+        "known_obstacle_clearance_threshold": cfg.known_obstacle_clearance_threshold,
+        "known_obstacle_clearance_penalty_scale": cfg.known_obstacle_clearance_penalty_scale,
+        "known_obstacle_clearance_improvement_reward_scale": cfg.known_obstacle_clearance_improvement_reward_scale,
+        "known_obstacle_clearance_improvement_clip": cfg.known_obstacle_clearance_improvement_clip,
         "escape_reward_scale": cfg.escape_reward_scale,
         "escape_reward_clip": cfg.escape_reward_clip,
         "escape_reward_trigger_distance": cfg.escape_reward_trigger_distance,
@@ -633,6 +642,7 @@ def build_modules(cfg: TrainConfig, device: torch.device):
         in_keys=["logits"],
         out_keys=["action"],
         distribution_class=Categorical,
+        default_interaction_type=InteractionType.RANDOM,
         return_log_prob=True,
         log_prob_key="log_prob",
     )
@@ -1395,14 +1405,14 @@ def collect_rollout(
         "mean_reward_goal_done": [],
         "mean_reward_map_done": [],
         "mean_reward_idle": [],
-        "mean_reward_escape": [],
-        "mean_reward_unblock": [],
-        "mean_reward_blocked": [],
+        "mean_reward_clearance": [],
+        "mean_reward_clearance_penalty": [],
+        "mean_reward_clearance_improvement": [],
         "mean_reward_collision": [],
         "mean_mapping_completion": [],
         "mean_nearest_obstacle_distance": [],
+        "mean_known_obstacle_distance": [],
         "mean_collision_flag": [],
-        "mean_blocked_flag": [],
         "mean_success_flag": [],
     }
     completed_episode_records: List[dict] = []
@@ -1549,14 +1559,14 @@ def collect_rollout(
             "mean_reward_goal_done": "reward_goal_done",
             "mean_reward_map_done": "reward_map_done",
             "mean_reward_idle": "reward_idle",
-            "mean_reward_escape": "reward_escape",
-            "mean_reward_unblock": "reward_unblock",
-            "mean_reward_blocked": "reward_blocked",
+            "mean_reward_clearance": "reward_clearance",
+            "mean_reward_clearance_penalty": "reward_clearance_penalty",
+            "mean_reward_clearance_improvement": "reward_clearance_improvement",
             "mean_reward_collision": "reward_collision",
             "mean_mapping_completion": "mapping_completion",
             "mean_nearest_obstacle_distance": "nearest_obstacle_distance",
+            "mean_known_obstacle_distance": "known_obstacle_distance",
             "mean_collision_flag": "collision_flag",
-            "mean_blocked_flag": "blocked_flag",
             "mean_success_flag": "success_flag",
         }
         for metric_name, info_key in info_metric_sources.items():

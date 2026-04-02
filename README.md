@@ -194,9 +194,13 @@ runs_ccrl_stage/<stage_name>__<timestamp>/
 - `rollout/reward/global_progress_mean`
 - `rollout/reward/map_done_mean`
 - `rollout/reward/idle_mean`
+- `rollout/reward/clearance_mean`
+- `rollout/reward/clearance_penalty_mean`
+- `rollout/reward/clearance_improvement_mean`
 - `rollout/reward/collision_mean`
 - `rollout/mapping_completion_mean`
 - `rollout/nearest_obstacle_distance_mean`
+- `rollout/known_obstacle_distance_mean`
 - `rollout/collision_flag_rate`
 - `rollout/policy/entropy_mean`
 - `rollout/policy/max_prob_mean`
@@ -314,6 +318,10 @@ runs_ccrl_stage/<stage_name>__<timestamp>/
 - `hparam/newest_map_num_envs`
 - `hparam/env_count_decay`
 - `hparam/min_num_envs_per_map`
+- `hparam/known_obstacle_clearance_threshold`
+- `hparam/known_obstacle_clearance_penalty_scale`
+- `hparam/known_obstacle_clearance_improvement_reward_scale`
+- `hparam/known_obstacle_clearance_improvement_clip`
 - `hparam/eval_num_envs`
 - `hparam/max_steps`
 
@@ -328,6 +336,8 @@ runs_ccrl_stage/<stage_name>__<timestamp>/
 - `train/policy/approx_kl` 不能长期接近 0，也不能经常突然飙很大。
 - `train/policy/clip_fraction` 长期为 0 说明更新太弱，长期过高说明更新太激进。
 - `train/value/explained_variance` 应逐渐变好；如果长期很差，critic 往往没学稳。
+- `rollout/known_obstacle_distance_mean` 不需要无上限升高，但不应长期贴近很小的危险距离。
+- `rollout/reward/clearance_mean` 如果长期明显为负，通常说明策略仍然经常贴墙。
 - `rollout/collision_flag_rate` 和 `eval/collision_rate` 应逐步下降。
 - `rollout/action/*_frac` 不能长期单动作塌缩，否则通常是在学坏策略。
 

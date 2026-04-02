@@ -208,6 +208,10 @@ def _base_cfg_from_args(args: argparse.Namespace, *, num_envs: int) -> base.Trai
             "map_completion_threshold": args.map_completion_threshold,
             "map_done_reward": args.map_done_reward,
             "no_progress_penalty": args.no_progress_penalty,
+            "known_obstacle_clearance_threshold": args.known_obstacle_clearance_threshold,
+            "known_obstacle_clearance_penalty_scale": args.known_obstacle_clearance_penalty_scale,
+            "known_obstacle_clearance_improvement_reward_scale": args.known_obstacle_clearance_improvement_reward_scale,
+            "known_obstacle_clearance_improvement_clip": args.known_obstacle_clearance_improvement_clip,
             "collision_penalty": args.collision_penalty,
         }
     )
@@ -310,6 +314,26 @@ def build_stage_parser() -> argparse.ArgumentParser:
     parser.add_argument("--map_completion_threshold", type=float, default=defaults.map_completion_threshold)
     parser.add_argument("--map_done_reward", type=float, default=defaults.map_done_reward)
     parser.add_argument("--no_progress_penalty", type=float, default=defaults.no_progress_penalty)
+    parser.add_argument(
+        "--known_obstacle_clearance_threshold",
+        type=float,
+        default=defaults.known_obstacle_clearance_threshold,
+    )
+    parser.add_argument(
+        "--known_obstacle_clearance_penalty_scale",
+        type=float,
+        default=defaults.known_obstacle_clearance_penalty_scale,
+    )
+    parser.add_argument(
+        "--known_obstacle_clearance_improvement_reward_scale",
+        type=float,
+        default=defaults.known_obstacle_clearance_improvement_reward_scale,
+    )
+    parser.add_argument(
+        "--known_obstacle_clearance_improvement_clip",
+        type=float,
+        default=defaults.known_obstacle_clearance_improvement_clip,
+    )
     parser.add_argument("--collision_penalty", type=float, default=defaults.collision_penalty)
     return parser
 
@@ -715,6 +739,18 @@ class StageTrainer:
             "hparam/newest_map_num_envs": int(self.args.num_envs_per_map),
             "hparam/env_count_decay": float(self.args.env_count_decay),
             "hparam/min_num_envs_per_map": int(self.args.min_num_envs_per_map),
+            "hparam/known_obstacle_clearance_threshold": float(
+                self.args.known_obstacle_clearance_threshold
+            ),
+            "hparam/known_obstacle_clearance_penalty_scale": float(
+                self.args.known_obstacle_clearance_penalty_scale
+            ),
+            "hparam/known_obstacle_clearance_improvement_reward_scale": float(
+                self.args.known_obstacle_clearance_improvement_reward_scale
+            ),
+            "hparam/known_obstacle_clearance_improvement_clip": float(
+                self.args.known_obstacle_clearance_improvement_clip
+            ),
             "hparam/eval_num_envs": int(self.args.eval_num_envs),
             "hparam/max_steps": int(self.args.max_steps),
         }
@@ -1018,9 +1054,13 @@ class StageTrainer:
                         "rollout/reward/global_progress_mean": float(rollout_metrics.get("mean_reward_global_progress", 0.0)),
                         "rollout/reward/map_done_mean": float(rollout_metrics.get("mean_reward_map_done", 0.0)),
                         "rollout/reward/idle_mean": float(rollout_metrics.get("mean_reward_idle", 0.0)),
+                        "rollout/reward/clearance_mean": float(rollout_metrics.get("mean_reward_clearance", 0.0)),
+                        "rollout/reward/clearance_penalty_mean": float(rollout_metrics.get("mean_reward_clearance_penalty", 0.0)),
+                        "rollout/reward/clearance_improvement_mean": float(rollout_metrics.get("mean_reward_clearance_improvement", 0.0)),
                         "rollout/reward/collision_mean": float(rollout_metrics.get("mean_reward_collision", 0.0)),
                         "rollout/mapping_completion_mean": float(rollout_metrics.get("mean_mapping_completion", 0.0)),
                         "rollout/nearest_obstacle_distance_mean": float(rollout_metrics.get("mean_nearest_obstacle_distance", 0.0)),
+                        "rollout/known_obstacle_distance_mean": float(rollout_metrics.get("mean_known_obstacle_distance", 0.0)),
                         "rollout/collision_flag_rate": float(rollout_metrics.get("mean_collision_flag", 0.0)),
                         "rollout/policy/entropy_mean": float(rollout_metrics.get("mean_policy_entropy", 0.0)),
                         "rollout/policy/max_prob_mean": float(rollout_metrics.get("mean_policy_max_prob", 0.0)),

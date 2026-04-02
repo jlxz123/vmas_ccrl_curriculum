@@ -758,6 +758,31 @@ class AutoExplore(BaseScenario):
             return
         self.built_map[env_index, row, col] = self.built_free_value
 
+    def _known_obstacle_distance_default(self) -> float:
+        return float(max(self.lidar_range, self.known_obstacle_clearance_threshold))
+
+    def _refresh_known_obstacle_cache(self, env_index: int | None = None):
+        env_indices = range(self.world.batch_dim) if env_index is None else [env_index]
+        for current_env in env_indices:
+            occupied_mask = self.built_map[current_env] == self.built_occupied_value
+            if not np.any(occupied_mask):
+                self.known_obstacle_rows_per_env[current_env] = np.zeros((0,), dtype=np.int32)
+                self.known_obstacle_cols_per_env[current_env] = np.zeros((0,), dtype=np.int32)
+                continue
+
+            boundary_mask = adjacent_free_boundary_mask(
+                occupied_mask,
+                self.built_map[current_env],
+                self.built_free_value,
+            )
+            rows, cols = (
+                np.nonzero(boundary_mask)
+                if np.any(boundary_mask)
+                else np.nonzero(occupied_mask)
+            )
+            self.known_obstacle_rows_per_env[current_env] = np.asarray(rows, dtype=np.int32)
+            self.known_obstacle_cols_per_env[current_env] = np.asarray(cols, dtype=np.int32)
+
     def _refresh_mapping_statistics(self, env_index: int | None = None):
         env_indices = range(self.world.batch_dim) if env_index is None else [env_index]
         for current_env in env_indices:
@@ -794,6 +819,7 @@ class AutoExplore(BaseScenario):
                     self.built_map[current_env, wall_rows, wall_cols] = self.built_occupied_value
 
         self._refresh_mapping_statistics(env_index)
+        self._refresh_known_obstacle_cache(env_index)
         self.last_mapping_update_step = self.sim_step_counter
 
     def _set_agents_state_for_env(
@@ -848,11 +874,17 @@ class AutoExplore(BaseScenario):
             self.num_mapped_cells.zero_()
             self.mapping_completion.zero_()
             self.prev_mapping_completion.zero_()
+            self.prev_known_obstacle_distance.fill_(float(self._known_obstacle_distance_default()))
+            self.current_known_obstacle_distance.fill_(float(self._known_obstacle_distance_default()))
+            self._refresh_known_obstacle_cache(env_index=None)
             return
         self.built_map[env_index] = self.built_map_template[env_index].copy()
         self.num_mapped_cells[env_index] = 0.0
         self.mapping_completion[env_index] = 0.0
         self.prev_mapping_completion[env_index] = 0.0
+        self.prev_known_obstacle_distance[env_index] = float(self._known_obstacle_distance_default())
+        self.current_known_obstacle_distance[env_index] = float(self._known_obstacle_distance_default())
+        self._refresh_known_obstacle_cache(env_index=env_index)
 
     def _clear_goal_cache(self, env_index: int | None = None, reason: str | None = None):
         env_indices = range(self.world.batch_dim) if env_index is None else [env_index]
@@ -955,6 +987,30 @@ class AutoExplore(BaseScenario):
         if hit_distances.size == 0:
             return float(self.lidar_range)
         return float(np.clip(hit_distances.min(), self.lidar_range_min, self.lidar_range))
+
+    def _known_obstacle_distance_for_env(self, env_index: int) -> float:
+        rows = self.known_obstacle_rows_per_env[env_index]
+        cols = self.known_obstacle_cols_per_env[env_index]
+        if rows.size == 0 or cols.size == 0:
+            return float(self._known_obstacle_distance_default())
+
+        position_xy = (
+            self.world.agents[0].state.pos[env_index]
+            .detach()
+            .cpu()
+            .numpy()
+            .astype(np.float32)
+        )
+        return float(
+            min_distance_to_cells(
+                position_xy=position_xy,
+                rows=rows,
+                cols=cols,
+                map_cell_size=self.mapping_cell_size,
+                world_size_x=self.world_size_x,
+                world_size_y=self.world_size_y,
+            )
+        )
 
     def _set_goal_mask_for_env(self, env_index: int, goal_mask: np.ndarray) -> bool:
         candidate_mask = np.asarray(goal_mask, dtype=bool)
@@ -1478,6 +1534,18 @@ class AutoExplore(BaseScenario):
         self.map_done_reward = float(
             kwargs.pop("map_done_reward", kwargs.pop("success_reward", 1.0))
         )
+        self.known_obstacle_clearance_threshold = float(
+            kwargs.pop("known_obstacle_clearance_threshold", 0.35)
+        )
+        self.known_obstacle_clearance_penalty_scale = float(
+            kwargs.pop("known_obstacle_clearance_penalty_scale", 0.005)
+        )
+        self.known_obstacle_clearance_improvement_reward_scale = float(
+            kwargs.pop("known_obstacle_clearance_improvement_reward_scale", 0.001)
+        )
+        self.known_obstacle_clearance_improvement_clip = float(
+            kwargs.pop("known_obstacle_clearance_improvement_clip", 0.05)
+        )
         kwargs.pop("escape_reward_scale", None)
         kwargs.pop("escape_reward_clip", None)
         kwargs.pop("escape_reward_trigger_distance", None)
@@ -1599,6 +1667,9 @@ class AutoExplore(BaseScenario):
         self.last_goal_done_bonus = torch.zeros(batch_dim, device=device)
         self.last_map_done_bonus = torch.zeros(batch_dim, device=device)
         self.last_idle_penalty = torch.zeros(batch_dim, device=device)
+        self.last_clearance_penalty = torch.zeros(batch_dim, device=device)
+        self.last_clearance_improvement_reward = torch.zeros(batch_dim, device=device)
+        self.last_clearance_reward = torch.zeros(batch_dim, device=device)
         self.last_escape_reward = torch.zeros(batch_dim, device=device)
         self.last_unblock_bonus = torch.zeros(batch_dim, device=device)
         self.last_intervention_penalty = torch.zeros(batch_dim, device=device)
@@ -1608,6 +1679,24 @@ class AutoExplore(BaseScenario):
             device=device,
             dtype=torch.float32,
         )
+        self.prev_known_obstacle_distance = torch.full(
+            (batch_dim,),
+            fill_value=float(max(self.lidar_range, self.known_obstacle_clearance_threshold)),
+            device=device,
+            dtype=torch.float32,
+        )
+        self.current_known_obstacle_distance = torch.full(
+            (batch_dim,),
+            fill_value=float(max(self.lidar_range, self.known_obstacle_clearance_threshold)),
+            device=device,
+            dtype=torch.float32,
+        )
+        self.known_obstacle_rows_per_env = [
+            np.zeros((0,), dtype=np.int32) for _ in range(batch_dim)
+        ]
+        self.known_obstacle_cols_per_env = [
+            np.zeros((0,), dtype=np.int32) for _ in range(batch_dim)
+        ]
         self.collision_done = torch.zeros(batch_dim, device=device, dtype=torch.bool)
         self.success_reached = torch.zeros(batch_dim, device=device, dtype=torch.bool)
 
@@ -1678,10 +1767,15 @@ class AutoExplore(BaseScenario):
             self.last_goal_done_bonus.zero_()
             self.last_map_done_bonus.zero_()
             self.last_idle_penalty.zero_()
+            self.last_clearance_penalty.zero_()
+            self.last_clearance_improvement_reward.zero_()
+            self.last_clearance_reward.zero_()
             self.last_escape_reward.zero_()
             self.last_unblock_bonus.zero_()
             self.last_intervention_penalty.zero_()
             self.prev_nearest_obstacle_distance.fill_(float(self.lidar_range))
+            self.prev_known_obstacle_distance.fill_(float(self._known_obstacle_distance_default()))
+            self.current_known_obstacle_distance.fill_(float(self._known_obstacle_distance_default()))
             self.sim_step_counter = 0
             self.last_lidar_update_step = -1
             self.last_mapping_update_step = -1
@@ -1697,10 +1791,15 @@ class AutoExplore(BaseScenario):
             self.last_goal_done_bonus[env_index] = 0.0
             self.last_map_done_bonus[env_index] = 0.0
             self.last_idle_penalty[env_index] = 0.0
+            self.last_clearance_penalty[env_index] = 0.0
+            self.last_clearance_improvement_reward[env_index] = 0.0
+            self.last_clearance_reward[env_index] = 0.0
             self.last_escape_reward[env_index] = 0.0
             self.last_unblock_bonus[env_index] = 0.0
             self.last_intervention_penalty[env_index] = 0.0
             self.prev_nearest_obstacle_distance[env_index] = float(self.lidar_range)
+            self.prev_known_obstacle_distance[env_index] = float(self._known_obstacle_distance_default())
+            self.current_known_obstacle_distance[env_index] = float(self._known_obstacle_distance_default())
 
         for agent in self.world.agents:
             if env_index is None:
@@ -1736,6 +1835,9 @@ class AutoExplore(BaseScenario):
                     primary_agent,
                     current_env,
                 )
+                known_distance = self._known_obstacle_distance_for_env(current_env)
+                self.prev_known_obstacle_distance[current_env] = known_distance
+                self.current_known_obstacle_distance[current_env] = known_distance
         else:
             self.prev_mapping_completion[env_index] = self.mapping_completion[env_index]
             primary_agent = self.world.agents[0]
@@ -1743,6 +1845,9 @@ class AutoExplore(BaseScenario):
                 primary_agent,
                 env_index,
             )
+            known_distance = self._known_obstacle_distance_for_env(env_index)
+            self.prev_known_obstacle_distance[env_index] = known_distance
+            self.current_known_obstacle_distance[env_index] = known_distance
 
     def pre_step(self):
         for agent in self.world.agents:
@@ -1772,6 +1877,9 @@ class AutoExplore(BaseScenario):
             self.last_global_progress_reward.copy_(delta_completion * self.exploration_reward_scale)
             no_progress_mask = delta_completion <= self.progress_epsilon
             self.last_idle_penalty.copy_(no_progress_mask.float() * self.no_progress_penalty)
+            self.last_clearance_penalty.zero_()
+            self.last_clearance_improvement_reward.zero_()
+            self.last_clearance_reward.zero_()
 
             self.last_goal_progress_reward.zero_()
             self.last_goal_approach_reward.zero_()
@@ -1847,6 +1955,41 @@ class AutoExplore(BaseScenario):
                     primary_agent,
                     env_index,
                 )
+                self.current_known_obstacle_distance[env_index] = self._known_obstacle_distance_for_env(
+                    env_index
+                )
+
+            if self.known_obstacle_clearance_threshold > 0.0:
+                clearance_gap = torch.clamp(
+                    (
+                        self.known_obstacle_clearance_threshold
+                        - self.current_known_obstacle_distance
+                    )
+                    / max(self.known_obstacle_clearance_threshold, 1e-6),
+                    min=0.0,
+                    max=1.0,
+                )
+                self.last_clearance_penalty.copy_(
+                    -self.known_obstacle_clearance_penalty_scale * (clearance_gap ** 2)
+                )
+
+                unsafe_prev_mask = (
+                    self.prev_known_obstacle_distance
+                    < self.known_obstacle_clearance_threshold
+                )
+                improvement = torch.clamp(
+                    self.current_known_obstacle_distance - self.prev_known_obstacle_distance,
+                    min=0.0,
+                    max=self.known_obstacle_clearance_improvement_clip,
+                )
+                self.last_clearance_improvement_reward.copy_(
+                    unsafe_prev_mask.float()
+                    * self.known_obstacle_clearance_improvement_reward_scale
+                    * improvement
+                )
+                self.last_clearance_reward.copy_(
+                    self.last_clearance_penalty + self.last_clearance_improvement_reward
+                )
 
             self.shared_global_reward.copy_(
                 self.last_global_progress_reward
@@ -1855,6 +1998,7 @@ class AutoExplore(BaseScenario):
                 + self.last_goal_done_bonus
                 + self.last_map_done_bonus
                 + self.last_idle_penalty
+                + self.last_clearance_reward
                 + self.last_intervention_penalty
             )
 
@@ -1888,6 +2032,7 @@ class AutoExplore(BaseScenario):
                     self.collision_done |= current_agent.collision_mask
 
             self.prev_mapping_completion.copy_(self.mapping_completion)
+            self.prev_known_obstacle_distance.copy_(self.current_known_obstacle_distance)
 
         return self.shared_reward if self.shared_rew else agent.total_rew
 
@@ -1915,7 +2060,6 @@ class AutoExplore(BaseScenario):
         batch_dim = self.world.batch_dim
         device = self.world.device
         reward = self.shared_reward if self.shared_rew else agent.total_rew
-        zero_column = torch.zeros((batch_dim, 1), device=device, dtype=torch.float32)
         return {
             "reward_total": reward.unsqueeze(-1),
             "reward_global_progress": self.last_global_progress_reward.unsqueeze(-1),
@@ -1924,14 +2068,15 @@ class AutoExplore(BaseScenario):
             "reward_goal_done": self.last_goal_done_bonus.unsqueeze(-1),
             "reward_map_done": self.last_map_done_bonus.unsqueeze(-1),
             "reward_idle": self.last_idle_penalty.unsqueeze(-1),
-            "reward_escape": zero_column,
-            "reward_unblock": zero_column,
+            "reward_clearance": self.last_clearance_reward.unsqueeze(-1),
+            "reward_clearance_penalty": self.last_clearance_penalty.unsqueeze(-1),
+            "reward_clearance_improvement": self.last_clearance_improvement_reward.unsqueeze(-1),
             "reward_intervention": self.last_intervention_penalty.unsqueeze(-1),
-            "reward_blocked": zero_column,
             "reward_collision": agent.collision_penalty_rew.unsqueeze(-1),
             "reward_collision_total": agent.agent_collision_rew.unsqueeze(-1),
             "mapping_completion": self.mapping_completion.unsqueeze(-1),
             "nearest_obstacle_distance": self.prev_nearest_obstacle_distance.unsqueeze(-1),
+            "known_obstacle_distance": self.current_known_obstacle_distance.unsqueeze(-1),
             "num_mapped_cells": self.num_mapped_cells.unsqueeze(-1),
             "goal_active": self.goal_active.float().unsqueeze(-1),
             "goal_progress": self.goal_progress.unsqueeze(-1),
@@ -1967,7 +2112,6 @@ class AutoExplore(BaseScenario):
                 dtype=torch.float32,
             ),
             "collision_flag": agent.collision_mask.float().unsqueeze(-1),
-            "blocked_flag": zero_column,
             "success_flag": self.success_reached.float().unsqueeze(-1),
             "intervention_flag": self.current_intervention.float().unsqueeze(-1),
             "policy_action": self.current_policy_action,
