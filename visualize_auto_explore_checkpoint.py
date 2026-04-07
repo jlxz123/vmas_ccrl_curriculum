@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import time
 from dataclasses import fields
 from pathlib import Path
@@ -33,6 +34,7 @@ from vmas.simulator.utils import save_video
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_RUN_ROOT = SCRIPT_DIR / "runs_autonomy"
 DEFAULT_PHASE_NAME = "auto_explore"
+RESCUE_DEBUG_TEXT_LINES = N_TEXT_LINES_INTERACTIVE + 2
 
 
 def _split_dataset_dir_argument(dataset_dir_arg: str) -> list[str]:
@@ -203,6 +205,57 @@ def _load_config_from_run_dir(run_dir: Path) -> base.TrainConfig:
     return base.train_config_from_dict(filtered_config)
 
 
+def _load_raw_config_json(run_dir: Path) -> dict[str, Any]:
+    """直接读取运行目录里的原始 config.json。"""
+    config_path = run_dir / "config.json"
+    if not config_path.exists():
+        return {}
+    return json.loads(config_path.read_text(encoding="utf-8"))
+
+
+def _parse_optional_bool(value: Any) -> bool:
+    """兼容命令行 / JSON 里可能出现的字符串布尔值。"""
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in {"true", "1", "yes", "y", "on"}:
+            return True
+        if lowered in {"false", "0", "no", "n", "off", ""}:
+            return False
+    return bool(value)
+
+
+def _resolve_playback_rescue_enabled(
+    *,
+    run_dir: Path | None,
+    map_file: Path,
+    cfg: base.TrainConfig,
+    override: bool | None,
+) -> bool:
+    """决定回放时是否启用训练期同款 rescue。"""
+    if override is not None:
+        return bool(override)
+    if run_dir is None:
+        return bool(cfg.use_rescue)
+
+    config_data = _load_raw_config_json(run_dir)
+    map_name = map_file.name.lower()
+
+    resolved_flag_map = config_data.get("resolved_train_map_rescue_flags", {})
+    if isinstance(resolved_flag_map, dict):
+        for raw_path, raw_flag in resolved_flag_map.items():
+            if Path(str(raw_path)).name.lower() == map_name:
+                return _parse_optional_bool(raw_flag)
+
+    resolved_train_maps = config_data.get("resolved_train_maps", [])
+    rescue_map_flags = config_data.get("rescue_map_flags", [])
+    if isinstance(resolved_train_maps, list) and isinstance(rescue_map_flags, list):
+        for raw_path, raw_flag in zip(resolved_train_maps, rescue_map_flags):
+            if Path(str(raw_path)).name.lower() == map_name:
+                return _parse_optional_bool(raw_flag)
+
+    return _parse_optional_bool(config_data.get("use_rescue", cfg.use_rescue))
+
+
 def _find_run_dir_with_config(start_path: Path) -> Path | None:
     """从某个路径开始向上回溯，找到真正的“运行目录”。
 
@@ -344,7 +397,7 @@ def _resolve_resume_checkpoint_with_model_dir(
     )
 
 
-def _resolve_checkpoint_and_run_dir(args) -> tuple[Path, Path]:
+def _resolve_checkpoint_and_run_dir(args) -> tuple[Path, Path | None]:
     """根据命令行参数确定要看的 checkpoint 和所属运行目录。"""
     if args.checkpoint_path:
         checkpoint_path = _resolve_user_path(args.checkpoint_path)
@@ -352,9 +405,7 @@ def _resolve_checkpoint_and_run_dir(args) -> tuple[Path, Path]:
             raise FileNotFoundError(f"找不到 checkpoint：{args.checkpoint_path}")
         run_dir = _find_run_dir_with_config(checkpoint_path)
         if run_dir is None:
-            raise FileNotFoundError(
-                f"无法从 checkpoint 路径向上找到带 config.json 的运行目录：{checkpoint_path}"
-            )
+            return checkpoint_path.resolve(), None
         return checkpoint_path.resolve(), run_dir.resolve()
 
     if args.run_dir:
@@ -382,6 +433,73 @@ def _resolve_checkpoint_and_run_dir(args) -> tuple[Path, Path]:
         return checkpoint_path, run_dir
 
     raise ValueError("请至少提供 `--checkpoint_path`、`--run_dir` 或 `--resume_time` 其中之一。")
+
+
+def _build_standalone_config(
+    args,
+    checkpoint_path: Path,
+) -> base.TrainConfig:
+    """当没有运行目录 / config 时，用默认值加命令行参数构建一份回放配置。"""
+    config_data = base.default_train_config_dict()
+    config_data["output_dir"] = str(checkpoint_path.parent)
+    if args.map_file and str(args.map_file).strip():
+        resolved_map = _resolve_user_path(args.map_file, base_dir=SCRIPT_DIR)
+        if resolved_map is not None:
+            config_data["train_maps"] = str(resolved_map)
+            if (
+                args.use_ccrl_map_format is None
+                and resolved_map.suffix.lower() == ".npy"
+            ):
+                config_data["use_ccrl_map_format"] = True
+    return base.train_config_from_dict(config_data)
+
+
+def _apply_cli_overrides_to_cfg(
+    cfg: base.TrainConfig,
+    args,
+    *,
+    standalone_mode: bool,
+    map_file: Path | None = None,
+):
+    """统一把命令行覆盖项应用到回放配置上。"""
+    if args.device.strip():
+        cfg.device = args.device.strip()
+    if args.seed >= 0:
+        cfg.seed = int(args.seed)
+    if args.play_max_steps > 0:
+        cfg.max_steps = int(args.play_max_steps)
+    if args.lidar_range >= 0.0:
+        cfg.lidar_range = float(args.lidar_range)
+    if args.mapping_lidar_range >= 0.0:
+        cfg.mapping_lidar_range = float(args.mapping_lidar_range)
+    if args.lidar_range_min >= 0.0:
+        cfg.lidar_range_min = float(args.lidar_range_min)
+    if args.map_cell_size > 0.0:
+        cfg.map_cell_size = float(args.map_cell_size)
+    if args.mapping_grid_scale > 0:
+        cfg.mapping_grid_scale = int(args.mapping_grid_scale)
+    if args.local_map_extent_m > 0.0:
+        cfg.local_map_extent_m = float(args.local_map_extent_m)
+    if args.n_lidar_rays > 0:
+        cfg.n_lidar_rays = int(args.n_lidar_rays)
+    if args.linear_speed_max > 0.0:
+        cfg.linear_speed_max = float(args.linear_speed_max)
+    if args.angular_speed_max > 0.0:
+        cfg.angular_speed_max = float(args.angular_speed_max)
+    if args.ccrl_fixed_spawn_row > 0:
+        cfg.ccrl_fixed_spawn_row = int(args.ccrl_fixed_spawn_row)
+    if args.ccrl_fixed_spawn_col > 0:
+        cfg.ccrl_fixed_spawn_col = int(args.ccrl_fixed_spawn_col)
+    if args.random_init_pose is not None:
+        cfg.random_init_pose = bool(args.random_init_pose)
+    if args.terminate_on_collision is not None:
+        cfg.terminate_on_collision = bool(args.terminate_on_collision)
+    if args.rescue_replan_interval_steps > 0:
+        cfg.rescue_replan_interval_steps = int(args.rescue_replan_interval_steps)
+    if args.use_ccrl_map_format is not None:
+        cfg.use_ccrl_map_format = bool(args.use_ccrl_map_format)
+    elif standalone_mode and map_file is not None and map_file.suffix.lower() == ".npy":
+        cfg.use_ccrl_map_format = True
 
 
 def _resolve_map_file(
@@ -541,6 +659,30 @@ def _create_playback_env(
     )
 
 
+def _create_playback_rescue_manager(
+    cfg: base.TrainConfig,
+    *,
+    enabled: bool,
+):
+    """为单环境回放构建训练期同款 rescue manager。"""
+    if not enabled:
+        return None
+    return base.FrontierRescueManager(
+        num_envs=1,
+        enabled_env_mask=np.asarray([True], dtype=bool),
+        window_steps=cfg.rescue_window_steps,
+        completion_gain_threshold=cfg.rescue_completion_gain_threshold,
+        timeout_steps=cfg.rescue_timeout_steps,
+        replan_interval_steps=cfg.rescue_replan_interval_steps,
+        cooldown_steps=cfg.rescue_cooldown_steps,
+        min_component_cells=cfg.rescue_min_component_cells,
+        distance_weight=cfg.rescue_distance_weight,
+        boundary_weight=cfg.rescue_boundary_weight,
+        size_weight=cfg.rescue_size_weight,
+        buffer_capacity=cfg.rescue_buffer_capacity,
+    )
+
+
 def _build_default_step_csv_path(
     checkpoint_path: Path,
     map_file: Path,
@@ -591,6 +733,7 @@ class PolicyPlaybackEnv:
         save_step_csv: bool,
         step_csv_path: Path | None,
         stochastic_action: bool,
+        rescue_manager=None,
     ):
         self.env = env
         self.actor_network = actor_network
@@ -610,6 +753,10 @@ class PolicyPlaybackEnv:
         self.step_csv_file = None
         self.step_csv_writer = None
         self.stochastic_action = bool(stochastic_action)
+        self.rescue_manager = rescue_manager
+        self.episode_rescue_trigger_count = 0
+        self.episode_rescue_override_count = 0
+        self.episode_rescue_frontier_updated_count = 0
 
         self.current_agent_index = 0
         self.n_agents = self.env.unwrapped.n_agents
@@ -632,6 +779,7 @@ class PolicyPlaybackEnv:
         self.env.render()
         self.text_idx = len(self.env.unwrapped.text_lines)
         self._init_text()
+        self._install_rescue_render_hook()
 
         self.mapping_window = (
             RealtimeMappingWindow(self.env.unwrapped.scenario)
@@ -668,6 +816,14 @@ class PolicyPlaybackEnv:
         obs = self.env.reset()
         self.env.unwrapped.scenario.clear_control_context()
         self.env.unwrapped.scenario.clear_goal(env_index=0)
+        if self.rescue_manager is not None:
+            self.rescue_manager.reset_envs(
+                self.env.unwrapped,
+                torch.ones(1, device=self.device, dtype=torch.bool),
+            )
+        self.episode_rescue_trigger_count = 0
+        self.episode_rescue_override_count = 0
+        self.episode_rescue_frontier_updated_count = 0
         if self.mapping_window is not None:
             self.mapping_window.refresh()
 
@@ -676,36 +832,82 @@ class PolicyPlaybackEnv:
         while True:
             _pump_window_events(self.env.unwrapped.viewer.window)
             current_obs = _obs_from_gym_obs(obs)
-            action_tensor, action_id_tensor, action_logits_tensor = _compute_policy_action(
+            policy_action_tensor, policy_action_id_tensor, action_logits_tensor = _compute_policy_action(
                 actor_network=self.actor_network,
                 obs=current_obs,
                 device=self.device,
                 stochastic_action=self.stochastic_action,
             )
 
-            zero_action = torch.zeros_like(action_tensor)
+            zero_action = torch.zeros_like(policy_action_tensor)
+            executed_action_tensor = policy_action_tensor
+            executed_action_id_tensor = policy_action_id_tensor
             intervention_mask = torch.zeros(
-                action_tensor.shape[0],
+                policy_action_tensor.shape[0],
                 device=self.device,
                 dtype=torch.bool,
             )
+            rescue_triggered_step = 0
+            rescue_frontier_updated_step = 0
+            if self.rescue_manager is not None:
+                rescue_decision = self.rescue_manager.maybe_override_actions(
+                    env=self.env.unwrapped,
+                    current_obs=current_obs,
+                    policy_action_ids=policy_action_id_tensor,
+                )
+                executed_action_id_tensor = base.normalize_action_id_tensor(
+                    rescue_decision["executed_action_ids"]
+                )
+                intervention_mask = rescue_decision["intervention_mask"].reshape(-1).to(
+                    device=self.device,
+                    dtype=torch.bool,
+                )
+                executed_action_tensor = base.action_ids_to_env_actions(
+                    executed_action_id_tensor,
+                    dtype=torch.float32,
+                )
+                rescue_triggered_step = int(rescue_decision["trigger_count"])
+                self.episode_rescue_trigger_count += rescue_triggered_step
+                self.episode_rescue_override_count += int(intervention_mask.sum().item())
             self.env.unwrapped.scenario.set_control_context(
-                policy_action=action_tensor,
-                executed_action=action_tensor,
+                policy_action=policy_action_tensor,
+                executed_action=executed_action_tensor,
                 human_action=zero_action,
                 intervention_mask=intervention_mask,
             )
 
-            selected_action = action_tensor[0].detach().cpu().numpy().tolist()
-            selected_action_id = int(action_id_tensor[0].item())
-            obs, rew, done, info = self.env.step([selected_action])
+            selected_action = executed_action_tensor[0].detach().cpu().numpy().tolist()
+            selected_action_id = int(executed_action_id_tensor[0].item())
+            policy_action_id = int(policy_action_id_tensor[0].item())
+            obs, rew, done, _ = self.env.step([selected_action])
 
-            current_agent_name = self.agents[self.current_agent_index].name
-            current_info = info[current_agent_name]
+            current_info = base.extract_agent_info(
+                self.env.unwrapped.get_from_scenario(
+                    get_observations=False,
+                    get_rewards=False,
+                    get_infos=True,
+                    get_dones=False,
+                )[0]
+            )
+            if self.rescue_manager is not None:
+                rescue_step_result = self.rescue_manager.after_step(
+                    env=self.env.unwrapped,
+                    info=current_info,
+                    done_flags=torch.as_tensor(
+                        [bool(done)],
+                        device=self.device,
+                        dtype=torch.bool,
+                    ),
+                )
+                rescue_frontier_updated_step = int(
+                    rescue_step_result["frontier_updated_count"]
+                )
+                self.episode_rescue_frontier_updated_count += rescue_frontier_updated_step
             current_agent = self.agents[self.current_agent_index]
             current_reward = float(rew[self.current_agent_index])
             total_reward += current_reward
             done_flag = bool(done)
+            rescue_snapshot = self._rescue_debug_snapshot()
 
             if self.save_step_csv:
                 self._write_step_csv(
@@ -714,11 +916,15 @@ class PolicyPlaybackEnv:
                     current_agent=current_agent,
                     selected_action=selected_action,
                     selected_action_id=selected_action_id,
+                    policy_action_id=policy_action_id,
                     action_logits_tensor=action_logits_tensor,
                     current_reward=current_reward,
                     total_reward=total_reward,
                     current_info=current_info,
                     done_flag=done_flag,
+                    rescue_snapshot=rescue_snapshot,
+                    rescue_triggered_step=rescue_triggered_step,
+                    rescue_frontier_updated_step=rescue_frontier_updated_step,
                 )
 
             if self.display_info:
@@ -727,10 +933,12 @@ class PolicyPlaybackEnv:
                     step_index=step_index,
                     selected_action=selected_action,
                     selected_action_id=selected_action_id,
+                    policy_action_id=policy_action_id,
                     action_logits_tensor=action_logits_tensor,
                     current_reward=current_reward,
                     total_reward=total_reward,
                     current_info=current_info,
+                    rescue_snapshot=rescue_snapshot,
                 )
 
             should_render = (step_index % self.render_interval == 0) or done_flag
@@ -756,6 +964,7 @@ class PolicyPlaybackEnv:
                     step_index=step_index,
                     total_reward=total_reward,
                     current_info=current_info,
+                    rescue_snapshot=rescue_snapshot,
                 )
                 if self.save_render and len(self.frame_list) > 0:
                     save_video(
@@ -777,20 +986,27 @@ class PolicyPlaybackEnv:
         current_agent,
         selected_action: list[float],
         selected_action_id: int,
+        policy_action_id: int,
         action_logits_tensor: torch.Tensor,
         current_reward: float,
         total_reward: float,
         current_info: Dict[str, Any],
         done_flag: bool,
+        rescue_snapshot: Dict[str, Any],
+        rescue_triggered_step: int,
+        rescue_frontier_updated_step: int,
     ):
         """把当前 step 的关键调试信息写入 CSV。"""
         if self.step_csv_file is None:
             return
 
         action_norm = _safe_float_list(selected_action, expected_dim=2)
-        logits_list = _safe_float_list(action_logits_tensor[0], expected_dim=9)
+        logits_list = _safe_float_list(
+            action_logits_tensor[0],
+            expected_dim=int(action_logits_tensor.shape[-1]),
+        )
         probs = torch.softmax(action_logits_tensor[0].detach(), dim=-1)
-        prob_list = _safe_float_list(probs, expected_dim=9)
+        prob_list = _safe_float_list(probs, expected_dim=int(probs.shape[-1]))
         agent_state = _agent_state_snapshot(current_agent, env_index=0)
 
         row = {
@@ -803,6 +1019,10 @@ class PolicyPlaybackEnv:
             "done_flag": int(bool(done_flag)),
             "action_id": int(selected_action_id),
             "action_name": action_id_to_name(int(selected_action_id)),
+            "policy_action_id": int(policy_action_id),
+            "policy_action_name": action_id_to_name(int(policy_action_id)),
+            "executed_action_id": int(selected_action_id),
+            "executed_action_name": action_id_to_name(int(selected_action_id)),
             "action_norm_linear": action_norm[0],
             "action_norm_angular": action_norm[1],
             "action_real_linear": action_norm[0] * float(self.cfg.linear_speed_max),
@@ -821,7 +1041,6 @@ class PolicyPlaybackEnv:
             "goal_timeout_steps": _scalar(current_info["goal_timeout_steps"]),
             "goal_distance_proxy": _scalar(current_info["goal_distance_proxy"]),
             "goal_status_code": _scalar(current_info["goal_status_code"]),
-            "blocked_flag": _scalar(current_info["blocked_flag"]),
             "collision_flag": _scalar(current_info["collision_flag"]),
             "success_flag": _scalar(current_info["success_flag"]),
             "reward_total_info": _scalar(current_info["reward_total"]),
@@ -832,10 +1051,32 @@ class PolicyPlaybackEnv:
             "reward_map_done": _scalar(current_info["reward_map_done"]),
             "reward_idle": _scalar(current_info["reward_idle"]),
             "reward_intervention": _scalar(current_info["reward_intervention"]),
-            "reward_blocked": _scalar(current_info["reward_blocked"]),
             "reward_collision": _scalar(current_info["reward_collision"]),
             "reward_collision_total": _scalar(current_info["reward_collision_total"]),
             "intervention_flag": _scalar(current_info["intervention_flag"]),
+            "rescue_enabled": int(rescue_snapshot["enabled"]),
+            "rescue_active": int(rescue_snapshot["active"]),
+            "rescue_triggered_step": int(rescue_triggered_step),
+            "rescue_frontier_updated_step": int(rescue_frontier_updated_step),
+            "rescue_episode_trigger_count": int(self.episode_rescue_trigger_count),
+            "rescue_episode_override_count": int(self.episode_rescue_override_count),
+            "rescue_episode_frontier_updated_count": int(self.episode_rescue_frontier_updated_count),
+            "rescue_cooldown_steps": int(rescue_snapshot["cooldown_steps"]),
+            "rescue_active_steps": int(rescue_snapshot["active_steps"]),
+            "rescue_last_completion_gain": float(rescue_snapshot["last_completion_gain"]),
+            "rescue_goal_row": int(rescue_snapshot["goal_row"]),
+            "rescue_goal_col": int(rescue_snapshot["goal_col"]),
+            "rescue_target_row": int(rescue_snapshot["target_row"]),
+            "rescue_target_col": int(rescue_snapshot["target_col"]),
+            "rescue_goal_world_x": float(rescue_snapshot["goal_world_x"]),
+            "rescue_goal_world_y": float(rescue_snapshot["goal_world_y"]),
+            "rescue_target_world_x": float(rescue_snapshot["target_world_x"]),
+            "rescue_target_world_y": float(rescue_snapshot["target_world_y"]),
+            "rescue_target_heading_rad": float(rescue_snapshot["target_heading_rad"]),
+            "rescue_target_heading_deg": float(rescue_snapshot["target_heading_deg"]),
+            "rescue_target_relative_heading_deg": float(rescue_snapshot["target_relative_heading_deg"]),
+            "rescue_target_distance_m": float(rescue_snapshot["target_distance_m"]),
+            "rescue_path_remaining": int(rescue_snapshot["path_remaining"]),
         }
         for action_index, value in enumerate(logits_list):
             row[f"logit_{action_index}"] = value
@@ -859,13 +1100,14 @@ class PolicyPlaybackEnv:
         step_index: int,
         selected_action: list[float],
         selected_action_id: int,
+        policy_action_id: int,
         action_logits_tensor: torch.Tensor,
         current_reward: float,
         total_reward: float,
         current_info: Dict[str, Any],
+        rescue_snapshot: Dict[str, Any],
     ):
         """更新主渲染窗口左侧的调试文字。"""
-        logits_list = np.round(action_logits_tensor[0].detach().cpu().numpy(), 3).tolist()
         probs = torch.softmax(action_logits_tensor[0].detach(), dim=-1)
         prob_list = np.round(probs.cpu().numpy(), 3).tolist()
         linear_cmd = selected_action[0] * float(self.cfg.linear_speed_max)
@@ -873,35 +1115,39 @@ class PolicyPlaybackEnv:
 
         self._write_values(
             0,
-            f"模型: {self.checkpoint_path.name} | 地图: {self.map_file.name} | 模式: {'随机采样' if self.stochastic_action else '确定性'}",
+            f"模型: {self.checkpoint_path.name} | 地图: {self.map_file.name} | 模式: {'随机采样' if self.stochastic_action else '确定性'} | rescue: {'开' if rescue_snapshot['enabled'] else '关'}",
         )
         self._write_values(
             1,
-            f"Episode: {episode_index + 1}/{self.episodes} | Step: {step_index + 1}/{self.cfg.max_steps}",
+            f"Episode: {episode_index + 1}/{self.episodes} | Step: {step_index + 1}/{self.cfg.max_steps} | 完成度: {_scalar(current_info['mapping_completion']):.3f}",
         )
         self._write_values(
             2,
-            f"归一化动作: {np.round(selected_action, 3).tolist()} | 实际速度: [{linear_cmd:.3f}, {angular_cmd:.3f}]",
+            f"策略动作: {policy_action_id}({action_id_to_name(policy_action_id)}) -> 执行: {selected_action_id}({action_id_to_name(selected_action_id)}) | 实际速度: [{linear_cmd:.3f}, {angular_cmd:.3f}]",
         )
         self._write_values(
             3,
-            f"动作ID: {selected_action_id}({action_id_to_name(selected_action_id)}) | logits: {logits_list}",
+            f"熵: {float(base.action_logits_entropy(action_logits_tensor[0]).item()):.3f} | 最大概率: {float(probs.max().item()):.3f} | prob: {prob_list}",
         )
         self._write_values(
             4,
-            f"奖励: {current_reward:.3f} | 累计奖励: {total_reward:.3f} | 完成度: {_scalar(current_info['mapping_completion']):.3f}",
+            f"奖励: {current_reward:.3f} | 累计奖励: {total_reward:.3f} | global: {_scalar(current_info['reward_global_progress']):.3f}",
         )
         self._write_values(
             5,
-            f"blocked: {_scalar(current_info['blocked_flag']):.0f} | collision: {_scalar(current_info['collision_flag']):.0f} | success: {_scalar(current_info['success_flag']):.0f}",
+            f"goal_active: {_scalar(current_info['goal_active']):.0f} | goal_progress: {_scalar(current_info['goal_progress']):.3f} | goal_distance: {_scalar(current_info['goal_distance_proxy']):.3f}",
         )
         self._write_values(
             6,
-            "奖励分量 | "
-            f"global: {_scalar(current_info['reward_global_progress']):.3f} | "
-            f"idle: {_scalar(current_info['reward_idle']):.3f} | "
-            f"blocked: {_scalar(current_info['reward_blocked']):.3f} | "
-            f"collision: {_scalar(current_info['reward_collision']):.3f}",
+            f"collision: {_scalar(current_info['collision_flag']):.0f} | success: {_scalar(current_info['success_flag']):.0f} | intervention: {_scalar(current_info['intervention_flag']):.0f} | rescue_active: {int(rescue_snapshot['active'])} | gain50: {float(rescue_snapshot['last_completion_gain']):.4f} | remain: {int(rescue_snapshot['path_remaining'])}",
+        )
+        self._write_values(
+            7,
+            f"rescue_goal_grid: ({int(rescue_snapshot['goal_row'])}, {int(rescue_snapshot['goal_col'])}) | rescue_target_grid: ({int(rescue_snapshot['target_row'])}, {int(rescue_snapshot['target_col'])})",
+        )
+        self._write_values(
+            8,
+            f"target_world: ({float(rescue_snapshot['target_world_x']):.2f}, {float(rescue_snapshot['target_world_y']):.2f}) | dist: {float(rescue_snapshot['target_distance_m']):.2f} m | heading: {float(rescue_snapshot['target_heading_deg']):.1f}° | rel: {float(rescue_snapshot['target_relative_heading_deg']):.1f}°",
         )
 
     def _print_episode_summary(
@@ -910,6 +1156,7 @@ class PolicyPlaybackEnv:
         step_index: int,
         total_reward: float,
         current_info: Dict[str, Any],
+        rescue_snapshot: Dict[str, Any],
     ):
         """episode 结束后，把摘要打印到控制台，便于你回看。"""
         summary = {
@@ -920,7 +1167,6 @@ class PolicyPlaybackEnv:
             "steps": step_index + 1,
             "total_reward": round(total_reward, 4),
             "mapping_completion": round(_scalar(current_info["mapping_completion"]), 4),
-            "blocked_flag": int(round(_scalar(current_info["blocked_flag"]))),
             "collision_flag": int(round(_scalar(current_info["collision_flag"]))),
             "success_flag": int(round(_scalar(current_info["success_flag"]))),
             "reward_global_progress": round(
@@ -928,16 +1174,145 @@ class PolicyPlaybackEnv:
                 4,
             ),
             "reward_idle": round(_scalar(current_info["reward_idle"]), 4),
-            "reward_blocked": round(_scalar(current_info["reward_blocked"]), 4),
             "reward_collision": round(_scalar(current_info["reward_collision"]), 4),
+            "intervention_flag": int(round(_scalar(current_info["intervention_flag"]))),
+            "rescue_enabled": int(rescue_snapshot["enabled"]),
+            "rescue_episode_trigger_count": int(self.episode_rescue_trigger_count),
+            "rescue_episode_override_count": int(self.episode_rescue_override_count),
+            "rescue_episode_frontier_updated_count": int(self.episode_rescue_frontier_updated_count),
         }
         print(json.dumps(summary, ensure_ascii=False))
+
+    def _peek_rescue_target_cell(self, env_index: int = 0) -> tuple[int, int, int] | None:
+        if self.rescue_manager is None:
+            return None
+        state = self.rescue_manager.states[env_index]
+        plan = state.plan
+        if plan is None or len(plan.path_cells) == 0:
+            return None
+
+        scenario = self.env.unwrapped.scenario
+        agent = scenario.world.agents[0]
+        current_row, current_col = scenario._world_to_built_grid(
+            agent.state.pos[env_index]
+        )
+        start_index = min(int(state.path_cursor), len(plan.path_cells) - 1)
+        nearest_index = min(
+            range(start_index, len(plan.path_cells)),
+            key=lambda idx: abs(int(current_row) - int(plan.path_cells[idx][0]))
+            + abs(int(current_col) - int(plan.path_cells[idx][1])),
+        )
+        lookahead_index = min(
+            nearest_index + int(self.rescue_manager.path_lookahead_cells),
+            len(plan.path_cells) - 1,
+        )
+        target_row, target_col = plan.path_cells[lookahead_index]
+        return int(target_row), int(target_col), int(nearest_index)
+
+    def _rescue_debug_snapshot(self) -> Dict[str, Any]:
+        """读取当前单环境 rescue 状态。"""
+        if self.rescue_manager is None:
+            return {
+                "enabled": False,
+                "active": False,
+                "cooldown_steps": 0,
+                "active_steps": 0,
+                "last_completion_gain": 0.0,
+                "goal_row": -1,
+                "goal_col": -1,
+                "target_row": -1,
+                "target_col": -1,
+                "goal_world_x": 0.0,
+                "goal_world_y": 0.0,
+                "target_world_x": 0.0,
+                "target_world_y": 0.0,
+                "target_heading_rad": 0.0,
+                "target_heading_deg": 0.0,
+                "target_relative_heading_deg": 0.0,
+                "target_distance_m": 0.0,
+                "path_remaining": 0,
+            }
+
+        scenario = self.env.unwrapped.scenario
+        agent = scenario.world.agents[0]
+        robot_pos = (
+            agent.state.pos[0].detach().cpu().numpy().astype(np.float32).reshape(-1)
+        )
+        robot_rot = float(agent.state.rot[0].detach().cpu().reshape(-1)[0].item())
+        state = self.rescue_manager.states[0]
+        plan = state.plan
+        path_remaining = 0
+        goal_row = -1
+        goal_col = -1
+        target_row = -1
+        target_col = -1
+        goal_world_x = 0.0
+        goal_world_y = 0.0
+        target_world_x = 0.0
+        target_world_y = 0.0
+        target_heading_rad = 0.0
+        target_heading_deg = 0.0
+        target_relative_heading_deg = 0.0
+        target_distance_m = 0.0
+        if plan is not None:
+            peek = self._peek_rescue_target_cell(env_index=0)
+            nearest_index = int(state.path_cursor)
+            if peek is not None:
+                target_row, target_col, nearest_index = peek
+                target_world = scenario._built_grid_center_to_world(
+                    float(target_row),
+                    float(target_col),
+                )
+                target_world_x = float(target_world[0])
+                target_world_y = float(target_world[1])
+                delta_x = float(target_world_x - float(robot_pos[0]))
+                delta_y = float(target_world_y - float(robot_pos[1]))
+                target_distance_m = float(math.hypot(delta_x, delta_y))
+                target_heading_rad = float(math.atan2(delta_y, delta_x))
+                target_heading_deg = float(math.degrees(target_heading_rad))
+                target_relative_heading_deg = float(
+                    math.degrees(
+                        math.atan2(
+                            math.sin(target_heading_rad - robot_rot),
+                            math.cos(target_heading_rad - robot_rot),
+                        )
+                    )
+                )
+            path_remaining = max(0, len(plan.path_cells) - 1 - int(nearest_index))
+            goal_row = int(plan.goal_row)
+            goal_col = int(plan.goal_col)
+            goal_world = scenario._built_grid_center_to_world(
+                float(goal_row),
+                float(goal_col),
+            )
+            goal_world_x = float(goal_world[0])
+            goal_world_y = float(goal_world[1])
+        return {
+            "enabled": True,
+            "active": bool(plan is not None),
+            "cooldown_steps": int(state.cooldown_steps_remaining),
+            "active_steps": int(state.active_steps),
+            "last_completion_gain": float(state.last_completion_gain),
+            "goal_row": goal_row,
+            "goal_col": goal_col,
+            "target_row": target_row,
+            "target_col": target_col,
+            "goal_world_x": goal_world_x,
+            "goal_world_y": goal_world_y,
+            "target_world_x": target_world_x,
+            "target_world_y": target_world_y,
+            "target_heading_rad": target_heading_rad,
+            "target_heading_deg": target_heading_deg,
+            "target_relative_heading_deg": target_relative_heading_deg,
+            "target_distance_m": target_distance_m,
+            "path_remaining": int(path_remaining),
+        }
 
     def _init_text(self):
         """在主窗口里创建 7 行调试文字。"""
         from vmas.simulator import rendering
 
-        for i in range(N_TEXT_LINES_INTERACTIVE):
+        for i in range(RESCUE_DEBUG_TEXT_LINES):
             text_line = rendering.TextLine(
                 y=(self.text_idx + i) * 40,
                 font_size=self.font_size,
@@ -949,6 +1324,99 @@ class PolicyPlaybackEnv:
         """更新指定行文字。"""
         self.text_lines[index].set_text(message)
 
+    def _install_rescue_render_hook(self):
+        scenario = self.env.unwrapped.scenario
+        original_extra_render = scenario.extra_render
+
+        def _wrapped_extra_render(env_index: int = 0):
+            geoms = list(original_extra_render(env_index))
+            geoms.extend(self._build_rescue_overlay_geoms(env_index))
+            return geoms
+
+        scenario.extra_render = _wrapped_extra_render
+
+    def _build_rescue_overlay_geoms(self, env_index: int = 0) -> list:
+        if self.rescue_manager is None:
+            return []
+
+        snapshot = self._rescue_debug_snapshot()
+        if not bool(snapshot["active"]):
+            return []
+
+        from vmas.simulator import rendering
+
+        geoms: list = []
+        map_cell_size = float(max(getattr(self.cfg, "map_cell_size", 0.1), 0.05))
+
+        goal_row = int(snapshot["goal_row"])
+        goal_col = int(snapshot["goal_col"])
+        if goal_row >= 0 and goal_col >= 0:
+            goal_marker = rendering.make_circle(
+                radius=max(0.05, 0.22 * map_cell_size),
+                filled=False,
+            )
+            goal_xform = rendering.Transform()
+            goal_xform.set_translation(
+                float(snapshot["goal_world_x"]),
+                float(snapshot["goal_world_y"]),
+            )
+            goal_marker.add_attr(goal_xform)
+            goal_marker.set_color(1.0, 0.85, 0.1)
+            geoms.append(goal_marker)
+
+        target_row = int(snapshot["target_row"])
+        target_col = int(snapshot["target_col"])
+        if target_row < 0 or target_col < 0:
+            return geoms
+
+        scenario = self.env.unwrapped.scenario
+        robot_pos = (
+            scenario.world.agents[0].state.pos[env_index]
+            .detach()
+            .cpu()
+            .numpy()
+            .astype(np.float32)
+            .reshape(-1)
+        )
+        target_x = float(snapshot["target_world_x"])
+        target_y = float(snapshot["target_world_y"])
+
+        target_marker = rendering.make_circle(
+            radius=max(0.04, 0.16 * map_cell_size),
+            filled=True,
+        )
+        target_xform = rendering.Transform()
+        target_xform.set_translation(target_x, target_y)
+        target_marker.add_attr(target_xform)
+        target_marker.set_color(0.1, 1.0, 1.0)
+        geoms.append(target_marker)
+
+        guide_line = rendering.Line(
+            (float(robot_pos[0]), float(robot_pos[1])),
+            (target_x, target_y),
+            width=2,
+        )
+        guide_line.set_color(0.1, 1.0, 1.0)
+        geoms.append(guide_line)
+
+        heading = float(snapshot["target_heading_rad"])
+        arrow_len = max(0.08, 0.35 * map_cell_size)
+        wing_len = max(0.05, 0.18 * map_cell_size)
+        back_x = target_x - arrow_len * math.cos(heading)
+        back_y = target_y - arrow_len * math.sin(heading)
+        left_x = back_x + wing_len * math.cos(heading + math.pi / 2.0)
+        left_y = back_y + wing_len * math.sin(heading + math.pi / 2.0)
+        right_x = back_x + wing_len * math.cos(heading - math.pi / 2.0)
+        right_y = back_y + wing_len * math.sin(heading - math.pi / 2.0)
+
+        left_wing = rendering.Line((target_x, target_y), (left_x, left_y), width=2)
+        left_wing.set_color(0.1, 1.0, 1.0)
+        geoms.append(left_wing)
+        right_wing = rendering.Line((target_x, target_y), (right_x, right_y), width=2)
+        right_wing.set_color(0.1, 1.0, 1.0)
+        geoms.append(right_wing)
+        return geoms
+
 
 def parse_args():
     """命令行参数。"""
@@ -959,8 +1427,8 @@ def parse_args():
     parser.add_argument(
         "--checkpoint_path",
         type=str,
-        default=r"runs_ccrl_stage\s2_map1_map2__2026-04-01_12-28-58\model\stage_best.pt",
-        help="待可视化的 checkpoint 完整路径。给了这个参数时，优先直接使用它。",
+        default=r"trained_models\stage_2_best.pt",
+        help="待可视化的 checkpoint 完整路径。给了这个参数时，优先直接使用它；如果上层没有运行目录/config，也会退回到“默认配置 + 当前命令行参数”的独立模式。",
     )
     parser.add_argument(
         "--run_dir",
@@ -1013,7 +1481,7 @@ def parse_args():
     parser.add_argument(
         "--seed",
         type=int,
-        default=-1,
+        default=1,
         help="可选：覆盖可视化运行的随机种子。留 -1 表示沿用训练配置。",
     )
     parser.add_argument(
@@ -1025,13 +1493,13 @@ def parse_args():
     parser.add_argument(
         "--lidar_range",
         type=float,
-        default=-1.0,
+        default=3.0,
         help="可选：覆盖物理雷达最大量程，单位米。<0 表示沿用训练配置。",
     )
     parser.add_argument(
         "--mapping_lidar_range",
         type=float,
-        default=-1.0,
+        default=3.0,
         help="可选：覆盖建图/完成度/策略输入使用的有效量程，单位米。<0 表示沿用训练配置。",
     )
     parser.add_argument(
@@ -1053,10 +1521,64 @@ def parse_args():
         help="可选：覆盖建图分辨率放大倍数。<=0 表示沿用 checkpoint 配置。",
     )
     parser.add_argument(
+        "--local_map_extent_m",
+        type=float,
+        default=-1.0,
+        help="可选：覆盖局部地图物理范围（米）。独立模式下如果模型训练时改过这个值，可以在这里手动对齐。",
+    )
+    parser.add_argument(
+        "--n_lidar_rays",
+        type=int,
+        default=0,
+        help="可选：覆盖激光射线数量。独立模式下如果模型训练时改过这个值，可以在这里手动对齐。",
+    )
+    parser.add_argument(
+        "--linear_speed_max",
+        type=float,
+        default=-1.0,
+        help="可选：覆盖最大线速度。",
+    )
+    parser.add_argument(
+        "--angular_speed_max",
+        type=float,
+        default=-1.0,
+        help="可选：覆盖最大角速度。",
+    )
+    parser.add_argument(
+        "--ccrl_fixed_spawn_row",
+        type=int,
+        default=0,
+        help="可选：覆盖 CCRL 地图固定出生点行号（1-based）。<=0 表示不用。",
+    )
+    parser.add_argument(
+        "--ccrl_fixed_spawn_col",
+        type=int,
+        default=0,
+        help="可选：覆盖 CCRL 地图固定出生点列号（1-based）。<=0 表示不用。",
+    )
+    parser.add_argument(
         "--use_ccrl_map_format",
         action=argparse.BooleanOptionalAction,
         default=None,
         help="可选：是否强制按 CCRL 的地图编码读取地图。传入 `--use_ccrl_map_format` 时强制开启，传入 `--no-use_ccrl_map_format` 时强制关闭；不传则沿用训练配置，并对 `.npy` 文件自动识别。",
+    )
+    parser.add_argument(
+        "--random_init_pose",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="可选：覆盖是否随机初始位姿。独立模式下常用。",
+    )
+    parser.add_argument(
+        "--terminate_on_collision",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="可选：覆盖是否碰撞即终止。独立模式下常用。",
+    )
+    parser.add_argument(
+        "--rescue_replan_interval_steps",
+        type=int,
+        default=10,
+        help="覆盖回放时 rescue 锁定同一 frontier 目标后的重规划步数；0 表示沿用 checkpoint/config。",
     )
     parser.add_argument(
         "--episodes",
@@ -1094,6 +1616,12 @@ def parse_args():
         help="是否使用随机采样动作回放。默认关闭时直接取 logits 最大的动作；打开后可观察策略的随机探索倾向。",
     )
     parser.add_argument(
+        "--simulate_training_rescue",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="是否在回放里启用训练期同款 frontier rescue。默认按运行配置和当前地图自动判断。",
+    )
+    parser.add_argument(
         "--save_step_csv",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -1124,26 +1652,19 @@ def main():
     """脚本入口。"""
     args = parse_args()
     checkpoint_path, run_dir = _resolve_checkpoint_and_run_dir(args)
-    cfg = _load_config_from_run_dir(run_dir)
-
-    if args.device.strip():
-        cfg.device = args.device.strip()
-    if args.seed >= 0:
-        cfg.seed = int(args.seed)
-    if args.play_max_steps > 0:
-        cfg.max_steps = int(args.play_max_steps)
-    if args.lidar_range >= 0.0:
-        cfg.lidar_range = float(args.lidar_range)
-    if args.mapping_lidar_range >= 0.0:
-        cfg.mapping_lidar_range = float(args.mapping_lidar_range)
-    if args.lidar_range_min >= 0.0:
-        cfg.lidar_range_min = float(args.lidar_range_min)
-    if args.map_cell_size > 0.0:
-        cfg.map_cell_size = float(args.map_cell_size)
-    if args.mapping_grid_scale > 0:
-        cfg.mapping_grid_scale = int(args.mapping_grid_scale)
-    if args.use_ccrl_map_format is not None:
-        cfg.use_ccrl_map_format = bool(args.use_ccrl_map_format)
+    standalone_mode = run_dir is None
+    cfg = (
+        _load_config_from_run_dir(run_dir)
+        if run_dir is not None
+        else _build_standalone_config(args, checkpoint_path)
+    )
+    initial_map_file = _resolve_map_file(args, cfg, checkpoint_state={})
+    _apply_cli_overrides_to_cfg(
+        cfg,
+        args,
+        standalone_mode=standalone_mode,
+        map_file=initial_map_file,
+    )
 
     device = torch.device(cfg.device)
     torch.manual_seed(cfg.seed)
@@ -1155,7 +1676,25 @@ def main():
         model=model,
         optimizer=None,
     )
+    model.eval()
+    actor_network.eval()
     map_file = _resolve_map_file(args, cfg, checkpoint_state)
+    _apply_cli_overrides_to_cfg(
+        cfg,
+        args,
+        standalone_mode=standalone_mode,
+        map_file=map_file,
+    )
+    playback_rescue_enabled = _resolve_playback_rescue_enabled(
+        run_dir=run_dir,
+        map_file=map_file,
+        cfg=cfg,
+        override=args.simulate_training_rescue,
+    )
+    rescue_manager = _create_playback_rescue_manager(
+        cfg,
+        enabled=playback_rescue_enabled,
+    )
 
     env = _create_playback_env(
         map_file=map_file,
@@ -1187,13 +1726,15 @@ def main():
                 {
                     "event": "playback_start",
                     "checkpoint": str(checkpoint_path),
-                    "run_dir": str(run_dir),
+                    "run_dir": str(run_dir) if run_dir is not None else "",
+                    "standalone_mode": bool(standalone_mode),
                     "map_file": str(map_file),
                     "device": cfg.device,
                     "max_steps": cfg.max_steps,
                     "episodes": int(args.episodes),
                     "seed": int(cfg.seed),
                     "stochastic_action": bool(args.stochastic_action),
+                    "simulate_training_rescue": bool(playback_rescue_enabled),
                     "save_step_csv": bool(args.save_step_csv),
                     "step_csv_path": str(step_csv_path) if step_csv_path is not None else "",
                 },
@@ -1217,6 +1758,7 @@ def main():
             save_step_csv=args.save_step_csv,
             step_csv_path=step_csv_path,
             stochastic_action=args.stochastic_action,
+            rescue_manager=rescue_manager,
         )
         player.run()
     finally:
@@ -1227,3 +1769,17 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+"""
+python .\visualize_auto_explore_checkpoint.py ^
+    --run_dir runs_ccrl_stage\s3_map1_map2_map3__2026-04-05_01-06-18 ^
+    --checkpoint_name best ^
+    --map_file .\CCRLMaps\train_map_l3.npy ^
+    --device cuda ^
+    --episodes 1 ^
+    --render_interval 1 ^
+    --stochastic_action ^
+    --no-simulate_training_rescue ^
+    --no-save_step_csv
+"""

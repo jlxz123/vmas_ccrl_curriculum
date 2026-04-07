@@ -27,6 +27,7 @@ from typing import Dict, List, Sequence
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.distributions import Categorical, kl_divergence
 from tensordict import TensorDict
 from tensordict.nn import TensorDictModule, TensorDictSequential
@@ -46,6 +47,7 @@ from discrete_action_space import (
     batch_action_id_to_vector,
     iter_action_names,
 )
+from frontier_rescue import FrontierRescueManager
 from region_explorer_models import (
     RegionExplorerModel,
     build_region_explorer_model,
@@ -414,7 +416,7 @@ class TrainConfig:
     no_progress_penalty: float = -0.005
     known_obstacle_clearance_threshold: float = 0.35
     known_obstacle_clearance_penalty_scale: float = 0.005
-    known_obstacle_clearance_improvement_reward_scale: float = 0.001
+    known_obstacle_clearance_improvement_reward_scale: float = 0
     known_obstacle_clearance_improvement_clip: float = 0.05
     escape_reward_scale: float = 0.30
     escape_reward_clip: float = 0.05
@@ -441,6 +443,20 @@ class TrainConfig:
     disable_tqdm: bool = False
     ccrl_fixed_spawn_row: int = 0
     ccrl_fixed_spawn_col: int = 0
+    use_rescue: bool = False
+    rescue_window_steps: int = 50
+    rescue_completion_gain_threshold: float = 0.002
+    rescue_timeout_steps: int = 128
+    rescue_replan_interval_steps: int = 10
+    rescue_cooldown_steps: int = 12
+    rescue_min_component_cells: int = 64
+    rescue_distance_weight: float = 0.55
+    rescue_boundary_weight: float = 0.30
+    rescue_size_weight: float = 0.15
+    rescue_bc_weight: float = 1.0
+    rescue_bc_weight_final: float = 0.25
+    rescue_bc_anneal_updates: int = 2000
+    rescue_buffer_capacity: int = 16384
 
 
 class ActorWrapper(nn.Module):
@@ -552,16 +568,24 @@ def train_config_from_dict(config_data: dict) -> TrainConfig:
     return TrainConfig(**merged_config)
 
 
-def make_env_kwargs(cfg: TrainConfig) -> dict:
+def make_env_kwargs(
+    cfg: TrainConfig,
+    random_init_pose_override: bool | None = None,
+) -> dict:
     """把配置对象里的环境相关超参整理成场景构造参数。"""
+    random_init_pose = (
+        cfg.random_init_pose
+        if random_init_pose_override is None
+        else bool(random_init_pose_override)
+    )
     return {
         "map_observation_size": cfg.map_observation_size,
         "local_map_extent_m": cfg.local_map_extent_m,
         # 这里把“出生位姿是否随机”做成显式开关：
         # - True：每次 reset 都随机位置和朝向；
         # - False：固定在地图 PNG 里机器人标记点附近的默认出生位姿。
-        "random_init_pos": cfg.random_init_pose,
-        "random_init_rot": cfg.random_init_pose,
+        "random_init_pos": random_init_pose,
+        "random_init_rot": random_init_pose,
         "agent_spawn_noise": 0.0,
         "linear_speed_max": cfg.linear_speed_max,
         "angular_speed_max": cfg.angular_speed_max,
@@ -740,6 +764,16 @@ def compute_anchor_kl_coef(cfg: TrainConfig, global_update: int) -> float:
     )
 
 
+def compute_rescue_bc_weight(cfg: TrainConfig, global_update: int) -> float:
+    """按更新次数退火 rescue teacher 的 BC 权重。"""
+    return compute_linear_schedule_value(
+        start=float(cfg.rescue_bc_weight),
+        final=float(cfg.rescue_bc_weight_final),
+        anneal_updates=int(cfg.rescue_bc_anneal_updates),
+        global_update=global_update,
+    )
+
+
 def set_optimizer_learning_rate(
     optimizer: torch.optim.Optimizer,
     learning_rate: float,
@@ -775,6 +809,7 @@ def make_single_map_env(
     device: str,
     num_envs: int,
     seed: int,
+    random_init_pose_override: bool | None = None,
 ):
     """构建“单张地图 + VMAS 原生并行”的环境。"""
     return make_env(
@@ -786,7 +821,10 @@ def make_single_map_env(
         terminated_truncated=False,
         seed=seed,
         dict_spaces=False,
-        **make_env_kwargs(cfg),
+        **make_env_kwargs(
+            cfg,
+            random_init_pose_override=random_init_pose_override,
+        ),
     )
 
 
@@ -796,6 +834,7 @@ def make_multi_map_env(
     device: str,
     num_envs: int,
     seed: int,
+    random_init_pose_override: bool | None = None,
 ):
     if len(map_files) == 0:
         raise ValueError("make_multi_map_env requires at least one map")
@@ -808,7 +847,10 @@ def make_multi_map_env(
         terminated_truncated=False,
         seed=seed,
         dict_spaces=False,
-        **make_env_kwargs(cfg),
+        **make_env_kwargs(
+            cfg,
+            random_init_pose_override=random_init_pose_override,
+        ),
     )
 
 
@@ -854,15 +896,45 @@ def read_current_obs(env) -> Dict[str, torch.Tensor]:
     return extract_agent_obs(obs)
 
 
+def set_control_context(
+    env,
+    *,
+    policy_action: torch.Tensor,
+    executed_action: torch.Tensor,
+    intervention_mask: torch.Tensor | None = None,
+):
+    """把策略动作与实际执行动作写回 scenario。"""
+    zero_action = torch.zeros_like(executed_action)
+    if intervention_mask is None:
+        intervention_mask = torch.zeros(
+            executed_action.shape[0],
+            device=executed_action.device,
+            dtype=torch.bool,
+        )
+    else:
+        intervention_mask = intervention_mask.to(
+            device=executed_action.device,
+            dtype=torch.bool,
+        )
+    expert_action = torch.where(
+        intervention_mask.unsqueeze(-1),
+        executed_action,
+        zero_action,
+    )
+    env.scenario.set_control_context(
+        policy_action=policy_action,
+        executed_action=executed_action,
+        human_action=expert_action,
+        intervention_mask=intervention_mask,
+    )
+
+
 def set_policy_control_context(env, action: torch.Tensor):
     """把“策略输出 = 实际执行动作”的上下文写回 scenario。"""
-    zero_action = torch.zeros_like(action)
-    zero_mask = torch.zeros(action.shape[0], device=action.device, dtype=torch.bool)
-    env.scenario.set_control_context(
+    set_control_context(
+        env,
         policy_action=action,
         executed_action=action,
-        human_action=zero_action,
-        intervention_mask=zero_mask,
     )
 
 
@@ -1015,6 +1087,7 @@ def build_rollout_tensordict(
             "s_sensor": torch.stack(rollout["s_sensor"], dim=0),
             "action": torch.stack(rollout["action"], dim=0),
             "log_prob": torch.stack(rollout["log_prob"], dim=0),
+            "intervention_mask": torch.stack(rollout["intervention_mask"], dim=0),
             "next": next_td,
         },
         batch_size=[time_steps, batch_size],
@@ -1109,6 +1182,8 @@ def ppo_update(
     device: torch.device,
     reference_model: nn.Module | None = None,
     anchor_kl_coef: float = 0.0,
+    rescue_manager: FrontierRescueManager | None = None,
+    global_update: int = 1,
 ) -> dict:
     """执行一次 PPO 更新。
 
@@ -1129,15 +1204,33 @@ def ppo_update(
         )
 
     flat_batch = batch.reshape(-1)
-    total_samples = flat_batch.batch_size[0]
+    raw_total_samples = int(flat_batch.batch_size[0])
+    intervention_mask_values = flat_batch.get("intervention_mask", None)
+    if intervention_mask_values is not None:
+        intervention_mask_values = intervention_mask_values.reshape(-1).to(dtype=torch.bool)
+        intervention_samples = int(intervention_mask_values.sum().item())
+        valid_indices = torch.nonzero(
+            ~intervention_mask_values,
+            as_tuple=False,
+        ).reshape(-1)
+        flat_batch = flat_batch[valid_indices]
+    else:
+        intervention_samples = 0
+    total_samples = int(flat_batch.batch_size[0])
     expected_minibatches = int(
         cfg.ppo_epochs * math.ceil(total_samples / float(max(1, cfg.minibatch_size)))
+    ) if total_samples > 0 else 0
+    rescue_bc_weight = (
+        compute_rescue_bc_weight(cfg, global_update)
+        if rescue_manager is not None and len(rescue_manager.buffer) > 0
+        else 0.0
     )
     metrics = {
         "loss_objective": [],
         "loss_critic": [],
         "loss_entropy": [],
         "loss_anchor_kl": [],
+        "loss_rescue_bc": [],
         "mean_anchor_kl": [],
         "loss_total": [],
         "approx_kl": [],
@@ -1196,6 +1289,8 @@ def ppo_update(
                     "reason": reason,
                     "applied_minibatches": applied_minibatches,
                     "total_samples": int(total_samples),
+                    "raw_total_samples": int(raw_total_samples),
+                    "intervention_samples": int(intervention_samples),
                 },
                 ensure_ascii=False,
             )
@@ -1205,6 +1300,7 @@ def ppo_update(
             "loss_critic": 0.0,
             "loss_entropy": 0.0,
             "loss_anchor_kl": 0.0,
+            "loss_rescue_bc": 0.0,
             "mean_anchor_kl": 0.0,
             "loss_total": 0.0,
             "approx_kl": 0.0,
@@ -1222,13 +1318,60 @@ def ppo_update(
             "return_mean": 0.0,
             "return_std": 0.0,
             "grad_norm": 0.0,
+            "ppo_samples": int(total_samples),
+            "raw_total_samples": int(raw_total_samples),
+            "intervention_samples": int(intervention_samples),
+            "rescue_bc_weight": float(rescue_bc_weight),
+            "rescue_buffer_size": int(len(rescue_manager.buffer)) if rescue_manager is not None else 0,
             "update_skipped": 1,
             "applied_minibatches": applied_minibatches,
             "expected_minibatches": expected_minibatches,
         }
 
+    if (
+        total_samples <= 0
+        and rescue_manager is not None
+        and len(rescue_manager.buffer) > 0
+        and rescue_bc_weight > 0.0
+    ):
+        expected_minibatches = int(cfg.ppo_epochs)
+        for _ in range(cfg.ppo_epochs):
+            bc_batch = rescue_manager.buffer.sample(
+                batch_size=max(1, cfg.minibatch_size),
+                device=device,
+            )
+            rescue_logits = model.actor_params(
+                bc_batch["s_map"],
+                bc_batch["s_sensor"],
+            )
+            rescue_bc_loss = F.cross_entropy(
+                rescue_logits,
+                bc_batch["action"],
+            )
+            if not torch.isfinite(rescue_bc_loss).all():
+                return rollback_and_report("non_finite_rescue_bc_only")
+            total_loss = float(rescue_bc_weight) * rescue_bc_loss
+            optimizer.zero_grad(set_to_none=True)
+            total_loss.backward()
+            if not _module_gradients_all_finite(model):
+                optimizer.zero_grad(set_to_none=True)
+                return rollback_and_report("non_finite_gradients_bc_only")
+            grad_norm = torch.nn.utils.clip_grad_norm_(
+                model.parameters(),
+                cfg.max_grad_norm,
+            )
+            optimizer.step()
+            if not _module_parameters_all_finite(model):
+                return rollback_and_report("non_finite_parameters_after_bc_only_step")
+            metrics["loss_rescue_bc"].append(float(rescue_bc_loss.item()))
+            metrics["loss_total"].append(float(total_loss.item()))
+            metrics["grad_norm"].append(float(torch.as_tensor(grad_norm).item()))
+            applied_minibatches += 1
+
     for _ in range(cfg.ppo_epochs):
         # 每个 epoch 都重新打乱样本，避免固定顺序带来偏差。
+        if total_samples <= 0:
+            break
         permutation = torch.randperm(total_samples, device=device)
         for start_index in range(0, total_samples, cfg.minibatch_size):
             batch_indices = permutation[start_index : start_index + cfg.minibatch_size]
@@ -1310,6 +1453,23 @@ def ppo_update(
                 metrics["mean_anchor_kl"].append(float(anchor_kl.item()))
                 metrics["loss_anchor_kl"].append(float(weighted_anchor_kl.item()))
                 total_loss = total_loss + weighted_anchor_kl
+            if rescue_manager is not None and len(rescue_manager.buffer) > 0 and rescue_bc_weight > 0.0:
+                bc_batch = rescue_manager.buffer.sample(
+                    batch_size=max(1, cfg.minibatch_size),
+                    device=device,
+                )
+                rescue_logits = model.actor_params(
+                    bc_batch["s_map"],
+                    bc_batch["s_sensor"],
+                )
+                rescue_bc_loss = F.cross_entropy(
+                    rescue_logits,
+                    bc_batch["action"],
+                )
+                if not torch.isfinite(rescue_bc_loss).all():
+                    return rollback_and_report("non_finite_rescue_bc")
+                metrics["loss_rescue_bc"].append(float(rescue_bc_loss.item()))
+                total_loss = total_loss + float(rescue_bc_weight) * rescue_bc_loss
             if not torch.isfinite(total_loss).all():
                 return rollback_and_report("non_finite_total_loss")
             optimizer.zero_grad(set_to_none=True)
@@ -1334,6 +1494,7 @@ def ppo_update(
         "loss_critic": float(np.mean(metrics["loss_critic"])) if metrics["loss_critic"] else 0.0,
         "loss_entropy": float(np.mean(metrics["loss_entropy"])) if metrics["loss_entropy"] else 0.0,
         "loss_anchor_kl": float(np.mean(metrics["loss_anchor_kl"])) if metrics["loss_anchor_kl"] else 0.0,
+        "loss_rescue_bc": float(np.mean(metrics["loss_rescue_bc"])) if metrics["loss_rescue_bc"] else 0.0,
         "mean_anchor_kl": float(np.mean(metrics["mean_anchor_kl"])) if metrics["mean_anchor_kl"] else 0.0,
         "loss_total": float(np.mean(metrics["loss_total"])) if metrics["loss_total"] else 0.0,
         "approx_kl": float(np.mean(metrics["approx_kl"])) if metrics["approx_kl"] else 0.0,
@@ -1351,6 +1512,11 @@ def ppo_update(
         "return_mean": overall_return_mean,
         "return_std": overall_return_std,
         "grad_norm": float(np.mean(metrics["grad_norm"])) if metrics["grad_norm"] else 0.0,
+        "ppo_samples": int(total_samples),
+        "raw_total_samples": int(raw_total_samples),
+        "intervention_samples": int(intervention_samples),
+        "rescue_bc_weight": float(rescue_bc_weight),
+        "rescue_buffer_size": int(len(rescue_manager.buffer)) if rescue_manager is not None else 0,
         "update_skipped": 0,
         "applied_minibatches": applied_minibatches,
         "expected_minibatches": expected_minibatches,
@@ -1367,6 +1533,7 @@ def collect_rollout(
     schedules: List[dict],
     intent_enabled: bool,
     episode_tracker: dict | None = None,
+    rescue_manager: FrontierRescueManager | None = None,
 ) -> tuple[TensorDict, Dict[str, torch.Tensor], dict]:
     """收集一段 rollout。
 
@@ -1382,6 +1549,7 @@ def collect_rollout(
         "s_sensor": [],
         "action": [],
         "log_prob": [],
+        "intervention_mask": [],
         "reward": [],
         "done": [],
         "next_s_map": [],
@@ -1408,13 +1576,19 @@ def collect_rollout(
         "mean_reward_clearance": [],
         "mean_reward_clearance_penalty": [],
         "mean_reward_clearance_improvement": [],
+        "mean_reward_intervention": [],
         "mean_reward_collision": [],
         "mean_mapping_completion": [],
         "mean_nearest_obstacle_distance": [],
         "mean_known_obstacle_distance": [],
         "mean_collision_flag": [],
+        "mean_intervention_flag": [],
         "mean_success_flag": [],
     }
+    rescue_enabled = bool(cfg.use_rescue and not intent_enabled and rescue_manager is not None)
+    rescue_trigger_count = 0
+    rescue_override_count = 0
+    rescue_frontier_updated_count = 0
     completed_episode_records: List[dict] = []
     per_map_rollout_metrics: Dict[str, Dict[str, List[float]]] = {}
     tracker_map_keys: List[str] | None = None
@@ -1451,16 +1625,14 @@ def collect_rollout(
         )
         if reset_obs is not None:
             current_obs = reset_obs
+            if rescue_enabled:
+                rescue_manager.reset_envs(env, invalid_obs_mask)
         td = obs_to_tensordict(current_obs, device)
         with torch.no_grad():
             td = policy(td)
         action_ids = normalize_action_id_tensor(td["action"])
         log_prob = td["log_prob"].reshape(-1)
         action_logits = td["action_logits"]
-        executed_action = action_ids_to_env_actions(
-            action_ids,
-            dtype=torch.float32,
-        )
         action_dist = Categorical(logits=action_logits)
         policy_entropy = action_dist.entropy()
         policy_max_prob = action_dist.probs.max(dim=-1).values
@@ -1476,16 +1648,14 @@ def collect_rollout(
             )
             if reset_obs is not None:
                 current_obs = reset_obs
+                if rescue_enabled:
+                    rescue_manager.reset_envs(env, invalid_policy_mask)
                 td = obs_to_tensordict(current_obs, device)
                 with torch.no_grad():
                     td = policy(td)
                 action_ids = normalize_action_id_tensor(td["action"])
                 log_prob = td["log_prob"].reshape(-1)
                 action_logits = td["action_logits"]
-                executed_action = action_ids_to_env_actions(
-                    action_ids,
-                    dtype=torch.float32,
-                )
                 action_dist = Categorical(logits=action_logits)
                 policy_entropy = action_dist.entropy()
                 policy_max_prob = action_dist.probs.max(dim=-1).values
@@ -1498,7 +1668,38 @@ def collect_rollout(
                 "策略输出出现非有限值（NaN/Inf），即使 reset 异常环境后仍未恢复，说明当前模型已经数值发散。"
             )
 
-        set_policy_control_context(env, executed_action)
+        policy_action = action_ids_to_env_actions(
+            action_ids,
+            dtype=torch.float32,
+        )
+        if rescue_enabled:
+            rescue_decision = rescue_manager.maybe_override_actions(
+                env=env,
+                current_obs=current_obs,
+                policy_action_ids=action_ids,
+            )
+            executed_action_ids = normalize_action_id_tensor(
+                rescue_decision["executed_action_ids"]
+            )
+            intervention_mask = rescue_decision["intervention_mask"].reshape(-1).to(
+                device=device,
+                dtype=torch.bool,
+            )
+            rescue_trigger_count += int(rescue_decision["trigger_count"])
+            rescue_override_count += int(intervention_mask.sum().item())
+        else:
+            executed_action_ids = action_ids
+            intervention_mask = torch.zeros_like(action_ids, dtype=torch.bool)
+        executed_action = action_ids_to_env_actions(
+            executed_action_ids,
+            dtype=torch.float32,
+        )
+        set_control_context(
+            env,
+            policy_action=policy_action,
+            executed_action=executed_action,
+            intervention_mask=intervention_mask,
+        )
         next_obs_raw, reward_raw, done_raw, _ = env.step([executed_action])
         info = extract_agent_info(env.get_from_scenario(
             get_observations=False,
@@ -1510,6 +1711,15 @@ def collect_rollout(
         next_obs = extract_agent_obs(next_obs_raw)
         reward = reward_raw[0].detach().clone().to(device=device, dtype=torch.float32)
         done = done_raw.to(device=device, dtype=torch.bool)
+        if rescue_enabled:
+            rescue_step_result = rescue_manager.after_step(
+                env=env,
+                info=info,
+                done_flags=done,
+            )
+            rescue_frontier_updated_count += int(
+                rescue_step_result["frontier_updated_count"]
+            )
         invalid_next_mask = _invalid_env_mask_from_tensors(
             next_obs["s_map"],
             next_obs["s_sensor"],
@@ -1528,6 +1738,8 @@ def collect_rollout(
                 }
                 next_obs["s_map"][invalid_next_mask] = reset_obs["s_map"][invalid_next_mask]
                 next_obs["s_sensor"][invalid_next_mask] = reset_obs["s_sensor"][invalid_next_mask]
+                if rescue_enabled:
+                    rescue_manager.reset_envs(env, invalid_next_mask)
             reward = reward.clone()
             reward[invalid_next_mask] = 0.0
             done = done.clone()
@@ -1537,6 +1749,7 @@ def collect_rollout(
         rollout["s_sensor"].append(current_obs["s_sensor"].to(device=device, dtype=torch.float32))
         rollout["action"].append(action_ids.detach())
         rollout["log_prob"].append(log_prob.detach())
+        rollout["intervention_mask"].append(intervention_mask.detach())
         rollout["reward"].append(reward)
         rollout["done"].append(done)
         rollout["next_s_map"].append(next_obs["s_map"].to(device=device, dtype=torch.float32))
@@ -1549,7 +1762,7 @@ def collect_rollout(
         rollout_policy_entropy.append(float(policy_entropy.mean().item()))
         rollout_policy_max_prob.append(float(policy_max_prob.mean().item()))
         rollout_action_counts += torch.bincount(
-            action_ids.reshape(-1).to(device="cpu"),
+            executed_action_ids.reshape(-1).to(device="cpu"),
             minlength=NUM_DISCRETE_ACTIONS,
         ).to(dtype=torch.float64)
         info_metric_sources = {
@@ -1562,11 +1775,13 @@ def collect_rollout(
             "mean_reward_clearance": "reward_clearance",
             "mean_reward_clearance_penalty": "reward_clearance_penalty",
             "mean_reward_clearance_improvement": "reward_clearance_improvement",
+            "mean_reward_intervention": "reward_intervention",
             "mean_reward_collision": "reward_collision",
             "mean_mapping_completion": "mapping_completion",
             "mean_nearest_obstacle_distance": "nearest_obstacle_distance",
             "mean_known_obstacle_distance": "known_obstacle_distance",
             "mean_collision_flag": "collision_flag",
+            "mean_intervention_flag": "intervention_flag",
             "mean_success_flag": "success_flag",
         }
         for metric_name, info_key in info_metric_sources.items():
@@ -1630,6 +1845,8 @@ def collect_rollout(
                 tracker_lengths[env_index] = 0
 
         reset_obs = reset_done_envs(env, done)
+        if rescue_enabled and reset_obs is not None:
+            rescue_manager.reset_envs(env, done)
         current_obs = reset_obs if reset_obs is not None else next_obs
         record_episode_progress(
             schedules=schedules,
@@ -1651,6 +1868,18 @@ def collect_rollout(
         "mean_actor_loc_angular": 0.0,
         "mean_actor_scale_linear": 0.0,
         "mean_actor_scale_angular": 0.0,
+        "rescue_trigger_count": int(rescue_trigger_count),
+        "rescue_override_count": int(rescue_override_count),
+        "rescue_frontier_updated_count": int(rescue_frontier_updated_count),
+        "rescue_active_rate": (
+            float(rescue_override_count)
+            / float(max(cfg.rollout_length * current_obs["s_map"].shape[0], 1))
+        ),
+        "rescue_buffer_size": (
+            int(len(rescue_manager.buffer))
+            if rescue_enabled and rescue_manager is not None
+            else 0
+        ),
         **{
             f"action_fraction_{action_name}": float(
                 rollout_action_counts[action_id].item()
@@ -1689,6 +1918,63 @@ def _scalar_from_tensor(tensor: torch.Tensor, env_index: int) -> float:
     return float(tensor[env_index].reshape(-1)[0].item())
 
 
+def _build_eval_result_from_arrays(
+    *,
+    episode_returns: np.ndarray,
+    episode_lengths: np.ndarray,
+    success: np.ndarray,
+    final_completion: np.ndarray,
+    collisions: np.ndarray,
+    steps_to_terminal: np.ndarray,
+    goal_requested: np.ndarray,
+    goal_completion: np.ndarray,
+    goal_done_steps: np.ndarray,
+    goal_saturated: np.ndarray,
+) -> dict:
+    """把一批 eval env 的逐环境统计汇总成统一结果字典。"""
+    success_steps = steps_to_terminal[success > 0.5]
+    mean_steps_to_success = (
+        float(np.nanmean(success_steps)) if success_steps.size > 0 else math.nan
+    )
+
+    requested_mask = goal_requested.astype(bool)
+    if requested_mask.any():
+        requested_completion = goal_completion[requested_mask]
+        requested_done_steps = goal_done_steps[requested_mask]
+        requested_saturated = goal_saturated[requested_mask]
+        goal_90_rate = float(np.mean(requested_completion >= 0.90))
+        goal_completion_fraction = float(np.mean(requested_completion))
+        goal_saturation_rate = float(np.mean(requested_saturated))
+        steps_to_goal_clear = float(np.nanmean(requested_done_steps))
+    else:
+        goal_90_rate = 0.0
+        goal_completion_fraction = 0.0
+        goal_saturation_rate = 0.0
+        steps_to_goal_clear = math.nan
+
+    return {
+        "episodes": int(episode_returns.shape[0]),
+        "episode_return_mean": float(np.mean(episode_returns)),
+        "episode_return_median": float(np.median(episode_returns)),
+        "episode_return_std": float(np.std(episode_returns)),
+        "episode_length_mean": float(np.mean(episode_lengths)),
+        "episode_length_median": float(np.median(episode_lengths)),
+        "episode_length_std": float(np.std(episode_lengths)),
+        "success_rate": float(np.mean(success)),
+        "final_map_completion": float(np.mean(final_completion)),
+        "final_map_completion_median": float(np.median(final_completion)),
+        "collision_rate": float(np.mean(collisions > 0.5)),
+        "mean_steps_to_success": mean_steps_to_success,
+        "goal_completion_fraction": goal_completion_fraction,
+        "goal_90_rate": goal_90_rate,
+        "goal_saturation_rate": goal_saturation_rate,
+        "steps_to_goal_clear": steps_to_goal_clear,
+        "_episode_returns": episode_returns.tolist(),
+        "_episode_lengths": episode_lengths.astype(np.int32).tolist(),
+        "_final_completion_values": final_completion.tolist(),
+    }
+
+
 def evaluate_policy_on_map(
     actor_network: TensorDictSequential,
     cfg: TrainConfig,
@@ -1706,6 +1992,7 @@ def evaluate_policy_on_map(
         device=str(device),
         num_envs=cfg.eval_num_envs,
         seed=cfg.seed,
+        random_init_pose_override=False,
     )
     obs = extract_agent_obs(eval_env.reset())
     num_envs = cfg.eval_num_envs
@@ -1888,47 +2175,18 @@ def evaluate_policy_on_map(
         eval_progress.close()
         close_env(eval_env)
 
-    success_steps = steps_to_terminal[success > 0.5]
-    mean_steps_to_success = (
-        float(np.nanmean(success_steps)) if success_steps.size > 0 else math.nan
+    result = _build_eval_result_from_arrays(
+        episode_returns=episode_returns,
+        episode_lengths=episode_lengths,
+        success=success,
+        final_completion=final_completion,
+        collisions=collisions,
+        steps_to_terminal=steps_to_terminal,
+        goal_requested=goal_requested,
+        goal_completion=goal_completion,
+        goal_done_steps=goal_done_steps,
+        goal_saturated=goal_saturated,
     )
-
-    requested_mask = goal_requested.astype(bool)
-    if requested_mask.any():
-        requested_completion = goal_completion[requested_mask]
-        requested_done_steps = goal_done_steps[requested_mask]
-        requested_saturated = goal_saturated[requested_mask]
-        goal_90_rate = float(np.mean(requested_completion >= 0.90))
-        goal_completion_fraction = float(np.mean(requested_completion))
-        goal_saturation_rate = float(np.mean(requested_saturated))
-        steps_to_goal_clear = float(np.nanmean(requested_done_steps))
-    else:
-        goal_90_rate = 0.0
-        goal_completion_fraction = 0.0
-        goal_saturation_rate = 0.0
-        steps_to_goal_clear = math.nan
-
-    result = {
-        "episodes": int(num_envs),
-        "episode_return_mean": float(np.mean(episode_returns)),
-        "episode_return_median": float(np.median(episode_returns)),
-        "episode_return_std": float(np.std(episode_returns)),
-        "episode_length_mean": float(np.mean(episode_lengths)),
-        "episode_length_median": float(np.median(episode_lengths)),
-        "episode_length_std": float(np.std(episode_lengths)),
-        "success_rate": float(np.mean(success)),
-        "final_map_completion": float(np.mean(final_completion)),
-        "final_map_completion_median": float(np.median(final_completion)),
-        "collision_rate": float(np.mean(collisions > 0.5)),
-        "mean_steps_to_success": mean_steps_to_success,
-        "goal_completion_fraction": goal_completion_fraction,
-        "goal_90_rate": goal_90_rate,
-        "goal_saturation_rate": goal_saturation_rate,
-        "steps_to_goal_clear": steps_to_goal_clear,
-        "_episode_returns": episode_returns.tolist(),
-        "_episode_lengths": episode_lengths.astype(np.int32).tolist(),
-        "_final_completion_values": final_completion.tolist(),
-    }
     progress_write(
         parent_progress,
         json.dumps(
@@ -1945,6 +2203,8 @@ def evaluate_policy_on_map(
         ),
     )
     return result
+
+
 
 
 def is_map_mastered(
@@ -2512,6 +2772,23 @@ def run_phase(
                     rng=rng,
                     intent_enabled=intent_enabled,
                 )
+                rescue_manager = (
+                    FrontierRescueManager(
+                        num_envs=cfg.num_envs,
+                        window_steps=cfg.rescue_window_steps,
+                        completion_gain_threshold=cfg.rescue_completion_gain_threshold,
+                        timeout_steps=cfg.rescue_timeout_steps,
+                        replan_interval_steps=cfg.rescue_replan_interval_steps,
+                        cooldown_steps=cfg.rescue_cooldown_steps,
+                        min_component_cells=cfg.rescue_min_component_cells,
+                        distance_weight=cfg.rescue_distance_weight,
+                        boundary_weight=cfg.rescue_boundary_weight,
+                        size_weight=cfg.rescue_size_weight,
+                        buffer_capacity=cfg.rescue_buffer_capacity,
+                    )
+                    if cfg.use_rescue and not intent_enabled
+                    else None
+                )
                 resume_same_map = (
                     resume_state is not None
                     and int(resume_state.get("current_map_index", -1)) == map_index
@@ -2547,6 +2824,7 @@ def run_phase(
                         rng=rng,
                         schedules=schedules,
                         intent_enabled=intent_enabled,
+                        rescue_manager=rescue_manager,
                     )
                     update_metrics = ppo_update(
                         batch=batch,
@@ -2557,6 +2835,8 @@ def run_phase(
                         device=device,
                         reference_model=reference_model,
                         anchor_kl_coef=current_anchor_kl_coef,
+                        rescue_manager=rescue_manager,
+                        global_update=global_update,
                     )
 
                     if frame_budget_enabled:
@@ -2596,7 +2876,12 @@ def run_phase(
                         "loss_critic": update_metrics["loss_critic"],
                         "loss_entropy": update_metrics["loss_entropy"],
                         "loss_anchor_kl": update_metrics["loss_anchor_kl"],
+                        "loss_rescue_bc": update_metrics["loss_rescue_bc"],
                         "mean_anchor_kl": update_metrics["mean_anchor_kl"],
+                        "current_rescue_bc_weight": update_metrics["rescue_bc_weight"],
+                        "rescue_buffer_size": update_metrics["rescue_buffer_size"],
+                        "ppo_samples": update_metrics["ppo_samples"],
+                        "intervention_samples": update_metrics["intervention_samples"],
                         "update_skipped": update_metrics["update_skipped"],
                         "applied_minibatches": update_metrics["applied_minibatches"],
                     }

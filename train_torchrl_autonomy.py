@@ -101,6 +101,60 @@ def build_parser() -> argparse.ArgumentParser:
         default=defaults.known_obstacle_clearance_improvement_clip,
     )
     parser.add_argument("--collision_penalty", type=float, default=defaults.collision_penalty)
+    parser.add_argument(
+        "--use_rescue",
+        action=argparse.BooleanOptionalAction,
+        default=defaults.use_rescue,
+    )
+    parser.add_argument("--rescue_window_steps", type=int, default=defaults.rescue_window_steps)
+    parser.add_argument(
+        "--rescue_completion_gain_threshold",
+        type=float,
+        default=defaults.rescue_completion_gain_threshold,
+    )
+    parser.add_argument("--rescue_timeout_steps", type=int, default=defaults.rescue_timeout_steps)
+    parser.add_argument(
+        "--rescue_replan_interval_steps",
+        type=int,
+        default=defaults.rescue_replan_interval_steps,
+    )
+    parser.add_argument("--rescue_cooldown_steps", type=int, default=defaults.rescue_cooldown_steps)
+    parser.add_argument(
+        "--rescue_min_component_cells",
+        type=int,
+        default=defaults.rescue_min_component_cells,
+    )
+    parser.add_argument(
+        "--rescue_distance_weight",
+        type=float,
+        default=defaults.rescue_distance_weight,
+    )
+    parser.add_argument(
+        "--rescue_boundary_weight",
+        type=float,
+        default=defaults.rescue_boundary_weight,
+    )
+    parser.add_argument(
+        "--rescue_size_weight",
+        type=float,
+        default=defaults.rescue_size_weight,
+    )
+    parser.add_argument("--rescue_bc_weight", type=float, default=defaults.rescue_bc_weight)
+    parser.add_argument(
+        "--rescue_bc_weight_final",
+        type=float,
+        default=defaults.rescue_bc_weight_final,
+    )
+    parser.add_argument(
+        "--rescue_bc_anneal_updates",
+        type=int,
+        default=defaults.rescue_bc_anneal_updates,
+    )
+    parser.add_argument(
+        "--rescue_buffer_capacity",
+        type=int,
+        default=defaults.rescue_buffer_capacity,
+    )
     return parser
 
 
@@ -172,6 +226,20 @@ def build_config(args: argparse.Namespace) -> base.TrainConfig:
             "known_obstacle_clearance_improvement_reward_scale": args.known_obstacle_clearance_improvement_reward_scale,
             "known_obstacle_clearance_improvement_clip": args.known_obstacle_clearance_improvement_clip,
             "collision_penalty": args.collision_penalty,
+            "use_rescue": args.use_rescue,
+            "rescue_window_steps": args.rescue_window_steps,
+            "rescue_completion_gain_threshold": args.rescue_completion_gain_threshold,
+            "rescue_timeout_steps": args.rescue_timeout_steps,
+            "rescue_replan_interval_steps": args.rescue_replan_interval_steps,
+            "rescue_cooldown_steps": args.rescue_cooldown_steps,
+            "rescue_min_component_cells": args.rescue_min_component_cells,
+            "rescue_distance_weight": args.rescue_distance_weight,
+            "rescue_boundary_weight": args.rescue_boundary_weight,
+            "rescue_size_weight": args.rescue_size_weight,
+            "rescue_bc_weight": args.rescue_bc_weight,
+            "rescue_bc_weight_final": args.rescue_bc_weight_final,
+            "rescue_bc_anneal_updates": args.rescue_bc_anneal_updates,
+            "rescue_buffer_capacity": args.rescue_buffer_capacity,
         }
     )
 

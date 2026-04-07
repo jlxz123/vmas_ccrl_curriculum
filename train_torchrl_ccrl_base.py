@@ -21,6 +21,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent
 DEFAULT_MAP_DIR = PROJECT_ROOT / "CCRLMaps"
 DEFAULT_OUTPUT_ROOT = PROJECT_ROOT / "runs_ccrl_stage"
 EPISODE_HISTORY_WINDOW = 100
+STAGE_EVAL_METRIC_KIND = "latest_map_completion"
 
 
 def _map_sort_key(path: Path):
@@ -97,6 +98,40 @@ def _build_stage_map_env_counts(
     return {
         map_file: int(env_counts[map_file])
         for map_file in map_files
+    }
+
+
+def _parse_bool_text(value: str) -> bool:
+    normalized = str(value).strip().lower()
+    if normalized in {"1", "true", "t", "yes", "y"}:
+        return True
+    if normalized in {"0", "false", "f", "no", "n"}:
+        return False
+    raise ValueError(f"Invalid boolean flag: {value}")
+
+
+def _resolve_rescue_map_flags(
+    *,
+    train_map_files: list[str],
+    use_rescue: bool,
+    raw_flags: list[str] | None,
+) -> dict[str, bool]:
+    if not use_rescue:
+        return {map_file: False for map_file in train_map_files}
+
+    if raw_flags is None or len(raw_flags) == 0:
+        return {map_file: True for map_file in train_map_files}
+
+    if len(raw_flags) != len(train_map_files):
+        raise ValueError(
+            "--rescue_map_flags length must match --train_maps length: "
+            f"got {len(raw_flags)} flags for {len(train_map_files)} maps"
+        )
+
+    parsed_flags = [_parse_bool_text(flag) for flag in raw_flags]
+    return {
+        map_file: bool(parsed_flags[index])
+        for index, map_file in enumerate(train_map_files)
     }
 
 
@@ -213,6 +248,20 @@ def _base_cfg_from_args(args: argparse.Namespace, *, num_envs: int) -> base.Trai
             "known_obstacle_clearance_improvement_reward_scale": args.known_obstacle_clearance_improvement_reward_scale,
             "known_obstacle_clearance_improvement_clip": args.known_obstacle_clearance_improvement_clip,
             "collision_penalty": args.collision_penalty,
+            "use_rescue": args.use_rescue,
+            "rescue_window_steps": args.rescue_window_steps,
+            "rescue_completion_gain_threshold": args.rescue_completion_gain_threshold,
+            "rescue_timeout_steps": args.rescue_timeout_steps,
+            "rescue_replan_interval_steps": args.rescue_replan_interval_steps,
+            "rescue_cooldown_steps": args.rescue_cooldown_steps,
+            "rescue_min_component_cells": args.rescue_min_component_cells,
+            "rescue_distance_weight": args.rescue_distance_weight,
+            "rescue_boundary_weight": args.rescue_boundary_weight,
+            "rescue_size_weight": args.rescue_size_weight,
+            "rescue_bc_weight": args.rescue_bc_weight,
+            "rescue_bc_weight_final": args.rescue_bc_weight_final,
+            "rescue_bc_anneal_updates": args.rescue_bc_anneal_updates,
+            "rescue_buffer_capacity": args.rescue_buffer_capacity,
         }
     )
 
@@ -335,6 +384,70 @@ def build_stage_parser() -> argparse.ArgumentParser:
         default=defaults.known_obstacle_clearance_improvement_clip,
     )
     parser.add_argument("--collision_penalty", type=float, default=defaults.collision_penalty)
+    parser.add_argument(
+        "--use_rescue",
+        action=argparse.BooleanOptionalAction,
+        default=defaults.use_rescue,
+    )
+    parser.add_argument(
+        "--rescue_map_flags",
+        type=str,
+        nargs="*",
+        default=None,
+        help=(
+            "Per-train-map rescue enable flags, aligned with --train_maps order. "
+            "Example: --rescue_map_flags False True True"
+        ),
+    )
+    parser.add_argument("--rescue_window_steps", type=int, default=defaults.rescue_window_steps)
+    parser.add_argument(
+        "--rescue_completion_gain_threshold",
+        type=float,
+        default=defaults.rescue_completion_gain_threshold,
+    )
+    parser.add_argument("--rescue_timeout_steps", type=int, default=defaults.rescue_timeout_steps)
+    parser.add_argument(
+        "--rescue_replan_interval_steps",
+        type=int,
+        default=defaults.rescue_replan_interval_steps,
+    )
+    parser.add_argument("--rescue_cooldown_steps", type=int, default=defaults.rescue_cooldown_steps)
+    parser.add_argument(
+        "--rescue_min_component_cells",
+        type=int,
+        default=defaults.rescue_min_component_cells,
+    )
+    parser.add_argument(
+        "--rescue_distance_weight",
+        type=float,
+        default=defaults.rescue_distance_weight,
+    )
+    parser.add_argument(
+        "--rescue_boundary_weight",
+        type=float,
+        default=defaults.rescue_boundary_weight,
+    )
+    parser.add_argument(
+        "--rescue_size_weight",
+        type=float,
+        default=defaults.rescue_size_weight,
+    )
+    parser.add_argument("--rescue_bc_weight", type=float, default=defaults.rescue_bc_weight)
+    parser.add_argument(
+        "--rescue_bc_weight_final",
+        type=float,
+        default=defaults.rescue_bc_weight_final,
+    )
+    parser.add_argument(
+        "--rescue_bc_anneal_updates",
+        type=int,
+        default=defaults.rescue_bc_anneal_updates,
+    )
+    parser.add_argument(
+        "--rescue_buffer_capacity",
+        type=int,
+        default=defaults.rescue_buffer_capacity,
+    )
     return parser
 
 
@@ -425,8 +538,21 @@ class StageTrainer:
         eval_map_args = args.eval_maps if args.eval_maps else list(args.train_maps)
         self.eval_map_files = _resolve_stage_map_files(list(eval_map_args), args.map_dir)
         self.map_key_lookup = _assign_map_keys(self.train_map_files + self.eval_map_files)
+        self.map_file_by_key = {
+            map_key: map_file
+            for map_file, map_key in self.map_key_lookup.items()
+        }
         self.train_map_keys = [self.map_key_lookup[map_file] for map_file in self.train_map_files]
         self.eval_map_keys = [self.map_key_lookup[map_file] for map_file in self.eval_map_files]
+        self.latest_stage_map_file = self.train_map_files[-1]
+        if self.latest_stage_map_file not in self.eval_map_files:
+            raise ValueError("--eval_maps must include the newest stage train map")
+        self.latest_stage_map_key = self.map_key_lookup[self.latest_stage_map_file]
+        self.train_map_rescue_enabled_by_file = _resolve_rescue_map_flags(
+            train_map_files=self.train_map_files,
+            use_rescue=bool(self.args.use_rescue),
+            raw_flags=self.args.rescue_map_flags,
+        )
         self.train_map_env_counts_by_file = _build_stage_map_env_counts(
             map_files=self.train_map_files,
             newest_map_num_envs=int(self.args.num_envs_per_map),
@@ -438,6 +564,7 @@ class StageTrainer:
                 "map_file": map_file,
                 "map_key": self.map_key_lookup[map_file],
                 "train_env_count": int(self.train_map_env_counts_by_file[map_file]),
+                "rescue_enabled": bool(self.train_map_rescue_enabled_by_file[map_file]),
             }
             for map_file in self.train_map_files
         ]
@@ -452,6 +579,14 @@ class StageTrainer:
             for map_file in self.train_map_files
             for _ in range(int(self.train_map_env_counts_by_file[map_file]))
         ]
+        self.train_env_rescue_flags = np.asarray(
+            [
+                bool(self.train_map_rescue_enabled_by_file[map_file])
+                for map_file in self.train_map_files
+                for _ in range(int(self.train_map_env_counts_by_file[map_file]))
+            ],
+            dtype=bool,
+        )
         self.total_train_env_count = len(self.train_env_map_files)
         self.per_map_train_env_count = {
             self.map_key_lookup[map_file]: int(self.train_map_env_counts_by_file[map_file])
@@ -478,7 +613,14 @@ class StageTrainer:
         config_payload["resolved_train_maps"] = self.train_map_files
         config_payload["resolved_eval_maps"] = self.eval_map_files
         config_payload["map_keys"] = self.map_key_lookup
+        config_payload["latest_stage_map_file"] = self.latest_stage_map_file
+        config_payload["latest_stage_map_key"] = self.latest_stage_map_key
+        config_payload["stage_eval_metric_kind"] = STAGE_EVAL_METRIC_KIND
         config_payload["resolved_train_map_env_counts"] = self.train_map_env_count_items
+        config_payload["resolved_train_map_rescue_flags"] = {
+            map_file: bool(flag)
+            for map_file, flag in self.train_map_rescue_enabled_by_file.items()
+        }
         config_payload["total_train_env_count"] = int(self.total_train_env_count)
         self.logger = StageLogger(self.run_dir, args, config_payload)
 
@@ -500,6 +642,7 @@ class StageTrainer:
         self.current_obs = None
         self.schedules = None
         self.episode_tracker = None
+        self.rescue_manager = None
 
         self._restore_or_initialize()
         self._rebuild_train_env()
@@ -515,6 +658,7 @@ class StageTrainer:
                     "map_keys": self.map_key_lookup,
                     "train_map_env_counts": self.train_map_env_counts_by_file,
                     "train_map_items": self.train_map_env_count_items,
+                    "train_map_rescue_flags": self.train_map_rescue_enabled_by_file,
                     "total_train_env_count": int(self.total_train_env_count),
                 },
                 indent=2,
@@ -562,15 +706,22 @@ class StageTrainer:
 
             self.global_update = int(state.get("global_update", 0))
             self.frames = int(state.get("frames", 0))
-            self.best_score = float(state.get("best_score", -float("inf")))
-            self.best_update = int(state.get("best_update", 0))
             self.stop_reason = str(state.get("stop_reason", ""))
             self.elapsed_before_resume = float(state.get("elapsed_sec", 0.0))
             self.last_eval_update = int(state.get("last_eval_update", 0))
+            saved_metric_kind = str(state.get("stage_eval_metric_kind", ""))
+
+            if saved_metric_kind == STAGE_EVAL_METRIC_KIND:
+                self.best_score = float(state.get("best_score", -float("inf")))
+                self.best_update = int(state.get("best_update", 0))
+            else:
+                self.best_score = -float("inf")
+                self.best_update = 0
 
             self.stage_eval_history.clear()
-            for value in state.get("stage_eval_history", []):
-                self.stage_eval_history.append(float(value))
+            if saved_metric_kind == STAGE_EVAL_METRIC_KIND:
+                for value in state.get("stage_eval_history", []):
+                    self.stage_eval_history.append(float(value))
 
             self.global_episode_history = _restore_episode_history(
                 state.get("global_episode_history", None)
@@ -622,6 +773,24 @@ class StageTrainer:
             "returns": np.zeros(self.total_train_env_count, dtype=np.float32),
             "lengths": np.zeros(self.total_train_env_count, dtype=np.int32),
         }
+        self.rescue_manager = (
+            base.FrontierRescueManager(
+                num_envs=self.total_train_env_count,
+                enabled_env_mask=self.train_env_rescue_flags,
+                window_steps=self.cfg.rescue_window_steps,
+                completion_gain_threshold=self.cfg.rescue_completion_gain_threshold,
+                timeout_steps=self.cfg.rescue_timeout_steps,
+                replan_interval_steps=self.cfg.rescue_replan_interval_steps,
+                cooldown_steps=self.cfg.rescue_cooldown_steps,
+                min_component_cells=self.cfg.rescue_min_component_cells,
+                distance_weight=self.cfg.rescue_distance_weight,
+                boundary_weight=self.cfg.rescue_boundary_weight,
+                size_weight=self.cfg.rescue_size_weight,
+                buffer_capacity=self.cfg.rescue_buffer_capacity,
+            )
+            if self.cfg.use_rescue
+            else None
+        )
 
     def _current_elapsed_sec(self) -> float:
         if self.run_start_time is None:
@@ -643,6 +812,11 @@ class StageTrainer:
             "learning_rate": base.compute_learning_rate(self.cfg, self.global_update),
             "entropy_coef": base.compute_entropy_coef(self.cfg, self.global_update),
             "ppo_clip": base.compute_ppo_clip(self.cfg, self.global_update),
+            "rescue_bc_weight": (
+                base.compute_rescue_bc_weight(self.cfg, self.global_update)
+                if self.cfg.use_rescue
+                else 0.0
+            ),
             "value_coef": float(self.cfg.value_coef),
             "max_grad_norm": float(self.cfg.max_grad_norm),
             "effective_batch_size": float(self.total_train_env_count * self.args.rollout_length),
@@ -705,16 +879,21 @@ class StageTrainer:
             "stage/index": int(self.args.stage_index),
             "stage/selected_map_count": int(len(self.train_map_files)),
             "stage/total_train_env_count": int(self.total_train_env_count),
+            "stage/latest_map_key": self.latest_stage_map_key,
+            "stage/latest_map_name": Path(self.latest_stage_map_file).name,
             "stage/eval_window": int(self.args.stage_eval_window),
             "stage/completion_threshold": float(self.args.stage_completion_threshold),
             "stage/window_completion_mean": float(self._current_window_completion_mean()),
+            "stage/latest_map_window_completion_mean": float(self._current_window_completion_mean()),
             "stage/mastered": bool(self._stage_mastered()),
             "stage/best_completion_mean": float(self.best_score if math.isfinite(self.best_score) else 0.0),
+            "stage/best_latest_map_completion": float(self.best_score if math.isfinite(self.best_score) else 0.0),
             "stage/best_update": int(self.best_update),
             "stage/stop_reason": current_stop_reason if current_stop_reason else "running",
             "hparam/learning_rate": float(hparams["learning_rate"]),
             "hparam/entropy_coef": float(hparams["entropy_coef"]),
             "hparam/ppo_clip": float(hparams["ppo_clip"]),
+            "hparam/rescue_bc_weight": float(hparams["rescue_bc_weight"]),
             "hparam/value_coef": float(hparams["value_coef"]),
             "hparam/max_grad_norm": float(hparams["max_grad_norm"]),
             "hparam/effective_batch_size": float(hparams["effective_batch_size"]),
@@ -727,6 +906,9 @@ class StageTrainer:
             "hparam/base_ppo_clip": float(self.args.ppo_clip),
             "hparam/final_ppo_clip": float(self.args.ppo_clip_final),
             "hparam/ppo_clip_anneal_updates": int(self.args.ppo_clip_anneal_updates),
+            "hparam/base_rescue_bc_weight": float(self.args.rescue_bc_weight),
+            "hparam/final_rescue_bc_weight": float(self.args.rescue_bc_weight_final),
+            "hparam/rescue_bc_anneal_updates": int(self.args.rescue_bc_anneal_updates),
             "hparam/anchor_kl_coef": 0.0,
             "hparam/final_anchor_kl_coef": 0.0,
             "hparam/anchor_kl_anneal_updates": 0,
@@ -753,12 +935,22 @@ class StageTrainer:
             ),
             "hparam/eval_num_envs": int(self.args.eval_num_envs),
             "hparam/max_steps": int(self.args.max_steps),
+            "hparam/use_rescue": bool(self.args.use_rescue),
+            "hparam/rescue_window_steps": int(self.args.rescue_window_steps),
+            "hparam/rescue_replan_interval_steps": int(self.args.rescue_replan_interval_steps),
+            "hparam/rescue_enabled_map_count": int(
+                sum(int(flag) for flag in self.train_map_rescue_enabled_by_file.values())
+            ),
         }
         for map_key in self.train_map_keys:
             row[f"stage/per_map/{map_key}/train_env_count"] = int(
                 self.per_map_train_env_count.get(map_key, 0)
             )
             row[f"stage/per_map/{map_key}/included_in_stage"] = 1.0
+            map_file = self.map_file_by_key[map_key]
+            row[f"stage/per_map/{map_key}/rescue_enabled"] = float(
+                self.train_map_rescue_enabled_by_file.get(map_file, False)
+            )
             row[f"stage/per_map/{map_key}/best_eval_completion"] = float(
                 self.per_map_best_eval[map_key]["completion"]
             )
@@ -823,6 +1015,7 @@ class StageTrainer:
                 "elapsed_sec": float(self._current_elapsed_sec()),
                 "last_eval_update": int(self.last_eval_update),
                 "stop_reason": self.stop_reason,
+                "stage_eval_metric_kind": STAGE_EVAL_METRIC_KIND,
                 "stage_eval_history": list(self.stage_eval_history),
                 "global_episode_history": _serialize_episode_history(
                     self.global_episode_history
@@ -884,12 +1077,15 @@ class StageTrainer:
         ]
 
         mean_completion = float(np.mean(completion_values)) if completion_values.size > 0 else 0.0
-        self.stage_eval_history.append(mean_completion)
+        latest_map_completion = float(
+            eval_results[self.latest_stage_map_key]["final_map_completion"]
+        )
+        self.stage_eval_history.append(latest_map_completion)
         self.last_eval_update = int(self.global_update)
         stage_mastered = self._stage_mastered()
-        is_new_best = mean_completion >= self.best_score
+        is_new_best = latest_map_completion >= self.best_score
         if is_new_best:
-            self.best_score = mean_completion
+            self.best_score = latest_map_completion
             self.best_update = int(self.global_update)
 
         row_stop_reason = self.stop_reason
@@ -919,6 +1115,7 @@ class StageTrainer:
                 ) if eval_results else 0.0,
                 "eval/final_completion_mean": mean_completion,
                 "eval/final_completion_median": float(np.median(completion_values)) if completion_values.size > 0 else 0.0,
+                "eval/latest_map_completion": latest_map_completion,
                 "eval/collision_rate": float(
                     np.mean([result["collision_rate"] for result in eval_results.values()])
                 ) if eval_results else 0.0,
@@ -969,9 +1166,12 @@ class StageTrainer:
             "stage_index": int(self.args.stage_index),
             "train_maps": self.train_map_files,
             "eval_maps": self.eval_map_files,
+            "latest_stage_map_file": self.latest_stage_map_file,
+            "latest_stage_map_key": self.latest_stage_map_key,
             "run_dir": str(self.run_dir),
             "best_checkpoint_path": str((self.model_dir / "stage_best.pt").resolve()),
             "best_eval_completion_mean": float(self.best_score if math.isfinite(self.best_score) else 0.0),
+            "best_latest_map_completion": float(self.best_score if math.isfinite(self.best_score) else 0.0),
             "best_update": int(self.best_update),
             "stop_reason": self.stop_reason,
             "stopped_at_update": int(self.global_update),
@@ -1015,6 +1215,7 @@ class StageTrainer:
                     schedules=self.schedules,
                     intent_enabled=False,
                     episode_tracker=self.episode_tracker,
+                    rescue_manager=self.rescue_manager,
                 )
                 collect_sec = time.time() - collect_start
 
@@ -1030,6 +1231,8 @@ class StageTrainer:
                     optimizer=self.optimizer,
                     cfg=self.cfg,
                     device=self.device,
+                    rescue_manager=self.rescue_manager,
+                    global_update=self.global_update,
                 )
                 update_sec = time.time() - update_start
 
@@ -1057,11 +1260,18 @@ class StageTrainer:
                         "rollout/reward/clearance_mean": float(rollout_metrics.get("mean_reward_clearance", 0.0)),
                         "rollout/reward/clearance_penalty_mean": float(rollout_metrics.get("mean_reward_clearance_penalty", 0.0)),
                         "rollout/reward/clearance_improvement_mean": float(rollout_metrics.get("mean_reward_clearance_improvement", 0.0)),
+                        "rollout/reward/intervention_mean": float(rollout_metrics.get("mean_reward_intervention", 0.0)),
                         "rollout/reward/collision_mean": float(rollout_metrics.get("mean_reward_collision", 0.0)),
                         "rollout/mapping_completion_mean": float(rollout_metrics.get("mean_mapping_completion", 0.0)),
                         "rollout/nearest_obstacle_distance_mean": float(rollout_metrics.get("mean_nearest_obstacle_distance", 0.0)),
                         "rollout/known_obstacle_distance_mean": float(rollout_metrics.get("mean_known_obstacle_distance", 0.0)),
                         "rollout/collision_flag_rate": float(rollout_metrics.get("mean_collision_flag", 0.0)),
+                        "rollout/intervention_flag_rate": float(rollout_metrics.get("mean_intervention_flag", 0.0)),
+                        "rollout/rescue/trigger_count": int(rollout_metrics.get("rescue_trigger_count", 0)),
+                        "rollout/rescue/override_count": int(rollout_metrics.get("rescue_override_count", 0)),
+                        "rollout/rescue/frontier_updated_count": int(rollout_metrics.get("rescue_frontier_updated_count", 0)),
+                        "rollout/rescue/active_rate": float(rollout_metrics.get("rescue_active_rate", 0.0)),
+                        "rollout/rescue/buffer_size": int(rollout_metrics.get("rescue_buffer_size", 0)),
                         "rollout/policy/entropy_mean": float(rollout_metrics.get("mean_policy_entropy", 0.0)),
                         "rollout/policy/max_prob_mean": float(rollout_metrics.get("mean_policy_max_prob", 0.0)),
                         "rollout/action/linear_mean": float(rollout_metrics.get("mean_action_linear", 0.0)),
@@ -1071,6 +1281,7 @@ class StageTrainer:
                         "train/loss/policy": float(update_metrics.get("loss_objective", 0.0)),
                         "train/loss/value": float(update_metrics.get("loss_critic", 0.0)),
                         "train/loss/entropy": float(update_metrics.get("loss_entropy", 0.0)),
+                        "train/loss/bc": float(update_metrics.get("loss_rescue_bc", 0.0)),
                         "train/loss/total": float(update_metrics.get("loss_total", 0.0)),
                         "train/loss/anchor_kl": 0.0,
                         "train/policy/approx_kl": float(update_metrics.get("approx_kl", 0.0)),
@@ -1089,6 +1300,10 @@ class StageTrainer:
                         "train/return/mean": float(update_metrics.get("return_mean", 0.0)),
                         "train/return/std": float(update_metrics.get("return_std", 0.0)),
                         "train/grad/global_norm": float(update_metrics.get("grad_norm", 0.0)),
+                        "train/rescue/bc_weight": float(update_metrics.get("rescue_bc_weight", 0.0)),
+                        "train/rescue/buffer_size": int(update_metrics.get("rescue_buffer_size", 0)),
+                        "train/update/ppo_samples": int(update_metrics.get("ppo_samples", 0)),
+                        "train/update/intervention_samples": int(update_metrics.get("intervention_samples", 0)),
                         "train/update/applied_minibatches": int(update_metrics.get("applied_minibatches", 0)),
                         "train/update/expected_minibatches": int(update_metrics.get("expected_minibatches", 0)),
                         "train/update/skipped": bool(int(update_metrics.get("update_skipped", 0))),
@@ -1116,6 +1331,7 @@ class StageTrainer:
             if self.train_env is not None:
                 base.close_env(self.train_env)
                 self.train_env = None
+            self.rescue_manager = None
             self._save_summary()
             self.logger.close()
 

@@ -54,7 +54,14 @@ python -m pip install -r requirements.txt
 4. 所有选中的地图会一起组成一个 mixed-map batched VMAS 环境。
 5. 每次先 rollout `rollout_length` 步，再做一次 PPO 更新，这记为 `1` 个 update。
 6. 每隔 `eval_interval_updates` 次 update 做一次评估。
-7. 如果最近 `stage_eval_window` 次评估的 `eval/final_completion_mean` 均值达到 `stage_completion_threshold`，本 stage 自动结束。
+7. 如果最近 `stage_eval_window` 次评估里，最新地图的完成率均值达到 `stage_completion_threshold`，本 stage 自动结束。
+
+补充说明：
+
+- `--random_init_pose` 现在只影响训练环境。
+- 所有 `eval` 都固定初始位置与初始朝向，不再随 `--random_init_pose` 改变。
+- 当 `eval_maps` 包含多张图时，评估会按地图逐张执行；每张图内部仍使用 `eval_num_envs` 个并行环境。
+- `--eval_maps` 必须包含当前 stage 最新加入的那张训练图，因为 stage 切换只看这张图是否过线。
 8. 每个 stage 都会生成独立的输出目录，因此每个 stage 在 W&B 中也是独立 run。
 
 默认参数下，如果你把最新地图并行数设为 `64`，那么不同阶段的训练并行分配会自动变成：
@@ -180,8 +187,12 @@ runs_ccrl_stage/<stage_name>__<timestamp>/
 - `stage/eval_window`
 - `stage/completion_threshold`
 - `stage/window_completion_mean`
+- `stage/latest_map_window_completion_mean`
+- `stage/latest_map_key`
+- `stage/latest_map_name`
 - `stage/mastered`
 - `stage/best_completion_mean`
+- `stage/best_latest_map_completion`
 - `stage/best_update`
 - `stage/stop_reason`
 - `stage/final_update`
@@ -267,6 +278,7 @@ runs_ccrl_stage/<stage_name>__<timestamp>/
 - `eval/success_rate`
 - `eval/final_completion_mean`
 - `eval/final_completion_median`
+- `eval/latest_map_completion`
 - `eval/collision_rate`
 - `eval/mean_steps_to_success`
 - `stage/new_best`
@@ -372,3 +384,5 @@ python .\visualize_auto_explore_checkpoint.py `
 - `train_torchrl_ccrl_cppo.py` 和 `train_torchrl_ccrl_ppo.py` 目前共用同一套 staged 引擎，主要用于保留命名一致性；当前项目建议统一使用 `train_torchrl_ccrl_ccppo.py`。
 - 如果你只关心自主探索单图训练，可以继续使用 `train_torchrl_autonomy.py`。
 - 如果后面要接入意图相关训练，再基于当前底层控制模型继续扩展，不建议再回到旧工程流程。
+- 训练阶段是否随机出生由 `--random_init_pose` 控制；评估阶段始终固定初始位姿。
+- 多地图 stage 评估默认按地图逐张执行；例如 `stage3 + eval_num_envs=32` 时，会依次跑 3 次评估，每次都是单张图上的 `32` 个并行环境。

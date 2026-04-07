@@ -2,8 +2,23 @@
     "auto_explore_stage_1": {
         "phase": "auto_explore",
         "stage_level": 1,
-        "trained_time": "2026-03-31_23-46-55",
-        "model_original_dir": "runs_ccrl_stage/s1_map1__2026-03-31_23-46-55/model/stage_best.pt",
+        "trained_time": "2026-04-02_19-21-58",
+        "model_original_dir": "runs_ccrl_stage/s1_map1__2026-04-02_19-21-58/model/stage_best.pt",
         "model_now_dir": "trained_models/stage_1_best.pt"
+    },
+    "auto_explore_stage_2": {
+        "phase": "auto_explore",
+        "stage_level": 2,
+        "trained_time": "2026-04-03_18-07-09",
+        "model_original_dir": "runs_ccrl_stage/s2_map1_map2__2026-04-03_18-07-09/model/stage_best.pt",
+        "model_now_dir": "trained_models/stage_2_best.pt"
+    },
+    "auto_explore_stage_3_temp": {
+        "phase": "auto_explore",
+        "stage_level": 3,
+        "trained_time": "2026-04-05_17-02-30",
+        "model_original_dir": "runs_ccrl_stage/s3_map1_map2_map3__2026-04-05_17-02-30/model/stage_best.pt",
+        "model_now_dir": "trained_models/stage_3_best_temp.pt"
     }
+    
 }
